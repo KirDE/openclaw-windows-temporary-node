@@ -119,7 +119,9 @@ from this same revision available at
 Keep its exact bytes and LF endings. The foreground client checks the pinned
 SHA-256 digest. The directory and file must be local, free of reparse points,
 owned and writable only by Administrators, SYSTEM or TrustedInstaller.
-Local Service needs read access. The file is inert outside a registered task.
+Local Service needs read access. With multiple-restart consent the foreground
+client loads only the notification functions from this pinned file. This
+does not start the boot task or read its proof.
 Neither the client nor the verifier fetches executable code for maintenance.
 
 Use the reviewed local client in an interactive console with existing
@@ -139,10 +141,10 @@ A failed task probe prevents installation. No Relay token enters the task.
 Use matching client and verifier files. Wait for older tasks to finish or
 expire before replacing the verifier. Later automatic restarts depend on
 local WUA history, logon visibility and the existing Local Service rights
-for non-forced Windows restarts. With users signed in, the pinned verifier
-uses fixed local WTS declarations via `Add-Type` to query session state and
-send warnings. This requires existing Query Information and Message
-permissions. If policy prevents this, the task skips the restart. Leave
+for non-forced Windows restarts. With users signed in, both the foreground
+client and the task use fixed local WTS declarations via `Add-Type` to
+query session state and send warnings. This requires existing Query Information and Message
+permissions. If policy prevents this, the automatic restart is skipped. Leave
 restrictive policy in place. The task can still verify after a native restart.
 
 ## 4. Connect the Windows computer

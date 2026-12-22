@@ -245,9 +245,11 @@ $source = $ast.Extent.Text
 $start = $source.IndexOf('$updateConsent = Confirm-UpdateScope', [StringComparison]::Ordinal)
 $end = $source.IndexOf('$secureCode = Read-Host', [StringComparison]::Ordinal)
 $startup = [scriptblock]::Create($source.Substring($start, $end - $start))
+$noticePath = (Resolve-Path "$PSScriptRoot/../Verify-WindowsUpdate.ps1").Path
 function Test-ForegroundRestart {
     param([string]$Scenario, [string]$Expected)
 
+    function Get-LocalVerifierPath { return $noticePath }
     $case = 'restart'
     if ($Scenario -in 'success', 'systemOnly', 'itemRestart') { $case = $Scenario }
     $script:deleted = $script:installs = $script:prompts = $script:approvals = $script:searches = 0
@@ -292,12 +294,15 @@ function Test-ForegroundRestart {
             $xml = if ($Scenario -eq 'changedTask') { 'replacement' } else { 'original' }
             return @{ Enabled = $Scenario -ne 'disabled'; State = 3; LastTaskResult = 0; Definition = @{ XmlText = $xml } }
         }
-        return @{ folder = $folder; name = "Temporary-WindowsUpdate-$($Command.id)"; xml = 'original'; file = 'mock' }
+        return @{ folder = $folder; name = "Temporary-WindowsUpdate-$($Command.id)"; xml = 'original'; file = $noticePath }
     }
     function Start-Sleep {
         param($Seconds)
         if ($Seconds -eq 30) {
             $events.Add('warning')
+            if ($Scenario -eq 'changedLogon') { $sessions[1].Logon++ }
+            if ($Scenario -eq 'changedUser') { $sessions[1].User = 'new' }
+            if ($Scenario -eq 'lockDuringWarning') { $sessions[0].Flags = 0 }
             if ($Scenario -eq 'expired') { $proposal.expiresAt = $now - 1 }
         }
         elseif ($Seconds -eq 2) { $events.Add('retry') }
@@ -325,6 +330,10 @@ function Test-ForegroundRestart {
         if ($Uri -ne "$base/v1/results?session=test") { throw 'Unexpected POST' }
         $events.Add('post')
         $posts.Add(($Body | ConvertTo-Json -Compress))
+        if ($Scenario -eq 'disconnectDuringAck' -and $posts.Count -eq 2) { $sessions[1].State = 4 }
+        if ($Scenario -eq 'joinDuringAck' -and $posts.Count -eq 2) {
+            $sessions.Add([pscustomobject]@{ Id = 4; State = 0; Flags = 1; Logon = 45; Connect = 46; Disconnect = 0; User = 'new' })
+        }
         if ($Scenario -eq 'badReceipt' -and $posts.Count -eq 2) { return [pscustomobject]@{ ok = 'true' } }
         if ($Scenario -eq 'lostAck' -and $posts.Count -eq 1) { throw [TimeoutException]::new('Lost ACK') }
         if ($Scenario -eq 'rejected' -or ($Scenario -eq 'revoked' -and $posts.Count -eq 2)) {
@@ -344,6 +353,47 @@ function Test-ForegroundRestart {
             throw 'Restart consent sent to the Gateway'
         }
     }
+    # Startup imports the real notification helpers only. Replace every
+    # native boundary before running the foreground loop.
+    if ((Test-Path Function:Request-ServicingRestart) -or (Test-Path Function:Invoke-UpdateVerification)) {
+        throw 'Notification import exposed the boot entry point'
+    }
+    $sessions = [Collections.Generic.List[object]]::new()
+    $sessions.Add([pscustomobject]@{ Id = 1; State = 0; Flags = 1; Logon = 10; Connect = 11; Disconnect = 0; User = 'alice' })
+    $sessions.Add([pscustomobject]@{ Id = 3; State = 0; Flags = 1; Logon = 12; Connect = 13; Disconnect = 0; User = 'bob' })
+    if ($Scenario -eq 'locked') { $sessions[0].Flags = 0 }
+    if ($Scenario -eq 'disconnected') { $sessions[1].State = 4 }
+    if ($Scenario -eq 'unknownUser') { $sessions[1].User = '' }
+    function Get-ConsoleSessionId {
+        if ($Scenario -eq 'missingConsole') { return 7 }
+        return 1
+    }
+    function Get-CimInstance {
+        param($ClassName, $Filter)
+        if ($ClassName -eq 'Win32_ComputerSystem') {
+            if ($Scenario -eq 'noUsers') { return @{ UserName = $null } }
+            return @{ UserName = 'alice' }
+        }
+        if ($ClassName -in 'Win32_UserProfile', 'Win32_LogonSession') { return }
+        if ($ClassName -ne 'Win32_Process' -or $Filter -ne "Name='winlogon.exe'") { throw 'Unexpected desktop query' }
+        for ($i = $sessions.Count - 1; $i -ge 0; $i--) {
+            [pscustomobject]@{ SessionId = [uint32]$sessions[$i].Id }
+        }
+    }
+    function Get-LocalDesktop {
+        param([uint32]$Id)
+        if ($Scenario -eq 'queryDenied') { throw 'Cannot inspect session' }
+        return $sessions | Where-Object Id -eq $Id
+    }
+    function Send-LocalNotice {
+        param([uint32]$Id, [string]$Message)
+        if (-not $Message.Contains($proposal.updateId) -or $Message -notmatch 'revision 42' -or
+            $Message -notmatch '30 seconds' -or $Message -match 'wu_|Bearer') { throw 'Wrong notice' }
+        $events.Add("notice-$Id")
+        if ($Scenario -eq 'noticeDenied') { throw 'Message denied' }
+        if ($Scenario -eq 'invalidNoticeResult') { return 'false' }
+        return -not ($Scenario -eq 'partial' -and $Id -eq 3)
+    }
     try { & $loop 6>$null 3>$null }
     catch {
         if ($Scenario -ne 'rejected' -or $_.Exception.Message -notmatch 'revoked') { throw }
@@ -356,18 +406,29 @@ function Test-ForegroundRestart {
     }
 }
 
-Test-ForegroundRestart lostGet 'get retry get probe start post warning post check restart'
-Test-ForegroundRestart lostAck 'get probe start post retry post warning post check restart'
-Test-ForegroundRestart itemRestart 'get probe start post warning post check restart'
-Test-ForegroundRestart blocked 'get probe start post warning post check restart'
+foreach ($scenarioName in 'locked', 'disconnected', 'unknownUser', 'queryDenied', 'missingConsole', 'noUsers') {
+    Test-ForegroundRestart $scenarioName 'get probe start post'
+}
+Test-ForegroundRestart noticeDenied 'get probe start post notice-1'
+Test-ForegroundRestart invalidNoticeResult 'get probe start post notice-1'
+Test-ForegroundRestart partial 'get probe start post notice-1 notice-3'
+Test-ForegroundRestart changedLogon 'get probe start post notice-1 notice-3 warning'
+Test-ForegroundRestart changedUser 'get probe start post notice-1 notice-3 warning'
+Test-ForegroundRestart lockDuringWarning 'get probe start post notice-1 notice-3 warning'
+Test-ForegroundRestart disconnectDuringAck 'get probe start post notice-1 notice-3 warning post check'
+Test-ForegroundRestart joinDuringAck 'get probe start post notice-1 notice-3 warning post check'
+Test-ForegroundRestart lostGet 'get retry get probe start post notice-1 notice-3 warning post check restart'
+Test-ForegroundRestart lostAck 'get probe start post retry post notice-1 notice-3 warning post check restart'
+Test-ForegroundRestart itemRestart 'get probe start post notice-1 notice-3 warning post check restart'
+Test-ForegroundRestart blocked 'get probe start post notice-1 notice-3 warning post check restart'
 Test-ForegroundRestart installOnly 'get probe start post'
 Test-ForegroundRestart lateConsent 'get probe start post'
 Test-ForegroundRestart systemOnly 'get probe start post'
 Test-ForegroundRestart success 'get probe start post'
 Test-ForegroundRestart rejected 'get probe start post close'
-Test-ForegroundRestart revoked 'get probe start post warning post'
-Test-ForegroundRestart badReceipt 'get probe start post warning post'
-Test-ForegroundRestart expired 'get probe start post warning'
-Test-ForegroundRestart disabled 'get probe start post warning post check'
-Test-ForegroundRestart changedTask 'get probe start post warning post check'
+Test-ForegroundRestart revoked 'get probe start post notice-1 notice-3 warning post'
+Test-ForegroundRestart badReceipt 'get probe start post notice-1 notice-3 warning post'
+Test-ForegroundRestart expired 'get probe start post notice-1 notice-3 warning'
+Test-ForegroundRestart disabled 'get probe start post notice-1 notice-3 warning post check'
+Test-ForegroundRestart changedTask 'get probe start post notice-1 notice-3 warning post check'
 Write-Output 'Local restart consent, delivery, readiness and cancellation passed.'

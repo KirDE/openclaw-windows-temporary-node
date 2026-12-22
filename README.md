@@ -230,10 +230,14 @@ handed to Windows.
 
 **First optional restart.** After a successful install that specifically requires
 a restart, the console waits for the Gateway to acknowledge `reboot_required`.
-With startup permission, it displays a 30-second warning. Ctrl+C cancels the
-request during this interval. The console then reconfirms the pending receipt
-and rechecks the task definition, readiness, local verifier and deadline.
-Failure of any check skips the restart. The window must accommodate the
+With startup permission, it must find its own active, unlocked session and
+deliver a Windows warning to every signed-in desktop. The 30-second wait
+starts after Windows accepts all warnings. Ctrl+C in the console cancels
+the request during this interval. The console checks the same sessions
+after the wait and again after reconfirming the pending receipt, task
+definition, readiness and local verifier. A lock, disconnect, login change
+or failed warning defers the restart to Windows or the user. The verifier
+remains available until the deadline. The window must accommodate the
 warning and the task's one-minute boot delay. Allow additional time for
 Windows servicing, startup and network availability.
 

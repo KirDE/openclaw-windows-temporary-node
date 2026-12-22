@@ -27,7 +27,7 @@ function Import-TestFunction {
 }
 . Import-TestFunction $client @('Register-UpdateVerifier')
 . Import-TestFunction $worker @('Get-VerificationStatus', 'Invoke-UpdateVerification', 'Test-InstallationProgress',
-    'Test-UnattendedBoot', 'Get-RestartAudience', 'Test-RestartAudience')
+    'Test-UnattendedBoot', 'Get-RestartAudience', 'Test-RestartAudience', 'Send-RestartNotice')
 # Never load the native restart function. Check its only method call as text.
 if ([regex]::Matches($code, 'Invoke-CimMethod').Count -ne 1 -or
     $code -notmatch 'Invoke-CimMethod -InputObject \(Get-CimInstance -ClassName Win32_OperatingSystem\) -MethodName Win32ShutdownTracker -Arguments @\{\s+Flags = \[int\]2\s+Timeout = \[uint32\]0' -or
@@ -56,12 +56,12 @@ $failNoticeId = 0
 $wtsFailure = ''
 $changeAt = ''
 function Get-LocalDesktop {
-    param($Id)
+    param([uint32]$Id)
     if ($wtsFailure -eq 'query') { throw 'Query Information denied' }
     return $script:desktops | Where-Object Id -eq $Id
 }
 function Send-LocalNotice {
-    param($Id, $Message)
+    param([uint32]$Id, [string]$Message)
     if (-not $Message.Contains($command.updateId) -or $Message -notmatch 'revision 42' -or
         $Message -notmatch '30 seconds' -or $Message -match 'wu_|Bearer') { throw 'Invalid warning' }
     $script:trace.Add("notice-$Id")
@@ -88,7 +88,11 @@ function Get-CimInstance {
     param($ClassName, $Filter)
     if ($ClassName -eq 'Win32_Process') {
         if ($Filter -ne "Name='winlogon.exe'") { throw 'Unexpected desktop query' }
-        foreach ($item in $script:desktops) { @{ SessionId = $item.Id } }
+        # Windows PowerShell 5.1 sorts properties, not hashtable keys.
+        # Match the CIM property and deliberately enumerate in reverse order.
+        for ($i = $script:desktops.Count - 1; $i -ge 0; $i--) {
+            [pscustomobject]@{ SessionId = [uint32]$script:desktops[$i].Id }
+        }
         return
     }
     if ($ClassName -eq 'Win32_ComputerSystem') { return @{ UserName = $consoleUser } }
@@ -302,6 +306,11 @@ $script:desktops = @(
     [pscustomobject]@{ Id = 1; State = 0; Flags = 1; Logon = 10; Connect = 11; Disconnect = 0; User = 'alice' }
     [pscustomobject]@{ Id = 3; State = 0; Flags = 1; Logon = 12; Connect = 13; Disconnect = 0; User = 'bob' }
 )
+foreach ($desktop in (Get-CimInstance -ClassName Win32_Process -Filter "Name='winlogon.exe'")) {
+    if ($null -eq $desktop.PSObject.Properties['SessionId'] -or $desktop.SessionId -isnot [uint32]) {
+        throw 'CIM mock must expose SessionId as a UInt32 property for Windows PowerShell 5.1'
+    }
+}
 $script:desktops[1].State = 4 # disconnected
 Test-Verification '' 0
 $script:desktops[1].State = 0
@@ -316,9 +325,16 @@ $noticeReply = 401
 Test-Verification restart_notice 1
 if (($script:trace -join ' ') -ne 'restart_notice') { throw 'Warned after revoke' }
 $noticeReply = 204
+$failNoticeId = 1
+Test-Verification restart_notice 0
+if ($script:restarts -or ($script:trace -join ' ') -ne 'restart_notice notice-1') {
+    throw "First delivery failure must stop notification and restart. Got [$($script:trace -join ' ')]"
+}
 $failNoticeId = 3
 Test-Verification restart_notice 0
-if (($script:trace -join ' ') -ne 'restart_notice notice-1 notice-3') { throw 'Partial delivery must stop the restart' }
+if ($script:restarts -or ($script:trace -join ' ') -ne 'restart_notice notice-1 notice-3') {
+    throw "Partial delivery must stop the restart. Got [$($script:trace -join ' ')]"
+}
 $failNoticeId = 0
 $changeAt = 'warning'
 Test-Verification restart_notice 0

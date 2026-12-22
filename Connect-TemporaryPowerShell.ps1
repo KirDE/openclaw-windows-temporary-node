@@ -137,7 +137,7 @@ function Get-LocalVerifierPath {
                 ([int]$rule.FileSystemRights -band 0xD0156)) { throw 'Writable verifier path.' }
         }
     }
-    if ((Get-FileHash -LiteralPath $file -Algorithm SHA256).Hash -ne 'c45689fbc01b8f85758ab91aca60134dd2b5f34a543ec5dfd8346d164610cc9d') {
+    if ((Get-FileHash -LiteralPath $file -Algorithm SHA256).Hash -ne '598cfda516d6047891a7b99099e7aa81cf8d96f39ad573ce57ae06f8db374140') {
         throw 'Unrecognized local verifier.'
     }
     return $file
@@ -363,6 +363,10 @@ function Invoke-ApprovedWindowsUpdate {
     return $outcome
 }
 
+function Get-ConsoleSessionId {
+    return [Diagnostics.Process]::GetCurrentProcess().SessionId
+}
+
 function Request-LocalWindowsRestart {
     # A positive shutdown.exe timeout implicitly forces applications closed.
     # Keep the entire warning period in the foreground console.
@@ -384,19 +388,28 @@ function Invoke-ApprovedUpdateRestart {
         if ([DateTimeOffset]::UtcNow.AddSeconds(90).ToUnixTimeMilliseconds() -ge $Command.expiresAt) {
             throw 'Insufficient verification time.'
         }
+        # A foreground console must have its own visible desktop. The
+        # unattended path is reserved for the limited post-boot task.
+        $audience = Get-RestartAudience
+        if ($null -eq $audience -or $audience.ids -notcontains (Get-ConsoleSessionId) -or
+            -not (Send-RestartNotice -Audience $audience -Update $Command)) {
+            throw 'Cannot warn all signed-in users.'
+        }
         Write-Host "Windows Update $($Command.updateId) revision $($Command.revision) needs a restart." -ForegroundColor Yellow
         Write-Host 'Windows will be asked to restart in 30 seconds. Save your work. Press Ctrl+C to cancel this request.' -ForegroundColor Yellow
         Start-Sleep -Seconds 30
 
         # Reconfirm the same receipt in case the operator revoked it during
         # the warning. No command polling, new credentials or restart retries.
-        if ([DateTimeOffset]::UtcNow.ToUnixTimeMilliseconds() -ge $Command.expiresAt) { throw 'Window expired.' }
+        if ([DateTimeOffset]::UtcNow.ToUnixTimeMilliseconds() -ge $Command.expiresAt -or
+            -not (Test-RestartAudience $audience)) { throw 'Window expired or login sessions changed.' }
         $ack = Invoke-RelayJson -Method POST -Uri "$Base/v1/results?session=$SessionId" -Headers $Headers -Body $Result
         if ($ack.ok -isnot [bool] -or -not $ack.ok) { throw 'Missing receipt.' }
         $task = $Verifier.folder.GetTask($Verifier.name)
         if (-not $task.Enabled -or $task.State -ne 3 -or $task.LastTaskResult -ne 0 -or
             [string]::IsNullOrEmpty($Verifier.xml) -or $task.Definition.XmlText -cne $Verifier.xml -or
             (Get-LocalVerifierPath) -cne $Verifier.file -or
+            -not (Test-RestartAudience $audience) -or
             [DateTimeOffset]::UtcNow.AddMinutes(1).ToUnixTimeMilliseconds() -ge $Command.expiresAt) {
             throw 'Verifier unavailable.'
         }
@@ -425,6 +438,10 @@ $clientInfo = @{
 
 $updateConsent = Confirm-UpdateScope -Id $UpdateId -Number $Revision -Administrator $isAdmin -Base $base
 if ($updateConsent) {
+    if ($updateConsent.allowMultipleRestarts) {
+        # Only the protected local file whose SHA-256 matches this client.
+        . (Get-LocalVerifierPath) -NoticeFunctions
+    }
     # Restart consent stays on this PC and cannot be supplied by the Gateway.
     $clientInfo.updateConsent = @{
         updateId = $updateConsent.updateId

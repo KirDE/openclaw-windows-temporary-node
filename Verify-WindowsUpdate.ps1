@@ -1,35 +1,16 @@
 # Fixed, local Windows PowerShell entry point for one expiring Windows Update.
 # No support session, command channel, installer or external code.
-[CmdletBinding()]
+[CmdletBinding(DefaultParameterSetName = 'Verify')]
 param(
-    [Parameter(Mandatory = $true)]
+    [Parameter(Mandatory = $true, ParameterSetName = 'Verify')]
     [ValidatePattern('\A[a-f0-9]{24}\z')]
-    [string]$TaskId
+    [string]$TaskId,
+    [Parameter(Mandatory = $true, ParameterSetName = 'Notices')]
+    [switch]$NoticeFunctions
 )
 
 Set-StrictMode -Version Latest
 $ErrorActionPreference = 'Stop'
-
-function Test-InstallationProgress {
-    param($Searcher, $Scope, [long]$BootAt, [long]$Now)
-
-    # History is newest first. A sticky flag across boots, an uninstall or
-    # a failed servicing event must never drive another restart.
-    $count = $Searcher.GetTotalHistoryCount()
-    for ($index = 0; $index -lt $count; $index += 32) {
-        $entries = $Searcher.QueryHistory($index, [Math]::Min(32, $count - $index))
-        foreach ($entry in $entries) {
-            $date = [DateTime]::SpecifyKind($entry.Date, [DateTimeKind]::Utc)
-            $at = ([DateTimeOffset]$date).ToUnixTimeMilliseconds()
-            if ($at -le $BootAt) { return $false }
-            if ($entry.UpdateIdentity.UpdateID -eq $Scope.updateId) {
-                return ($at -le $Now -and $entry.UpdateIdentity.RevisionNumber -eq $Scope.revision -and
-                    $entry.Operation -eq 1 -and $entry.ResultCode -eq 2 -and $entry.HResult -eq 0)
-            }
-        }
-    }
-    return $false
-}
 
 function Test-UnattendedBoot {
     # Include disconnected profiles and remote users. A type 2 logon
@@ -130,10 +111,13 @@ function Get-RestartAudience {
         try { $info = Get-LocalDesktop -Id $desktop.SessionId }
         catch { return } # WTS unavailable or Query Information denied.
         if ($null -eq $info -or $info.Id -ne $desktop.SessionId) { return }
-        if (-not $info.User) { continue }
+        if (-not $info.User) {
+            if ($info.Logon -gt 0) { return }
+            continue
+        }
         if ($info.State -ne 0 -or $info.Flags -ne 1 -or $info.Logon -le 0) { return }
         $ids += $info.Id
-        $keys += "$($info.Id):$($info.Logon):$($info.Connect):$($info.Disconnect)"
+        $keys += "$($info.Id):$($info.Logon):$($info.Connect):$($info.Disconnect):$($info.User)"
     }
     if ($ids.Count) { return @{ ids = $ids; key = $keys -join ',' } }
 }
@@ -142,6 +126,46 @@ function Test-RestartAudience {
     param($Previous)
     $current = Get-RestartAudience
     return ($null -ne $current -and $current.key -ceq $Previous.key)
+}
+
+function Send-RestartNotice {
+    param($Audience, $Update)
+
+    if (-not $Audience.ids.Count -or -not (Test-RestartAudience $Audience)) { return $false }
+    $message = "Approved Windows Update $($Update.updateId) revision $($Update.revision) needs a restart. Save your work. Windows may restart in 30 seconds. Applications can block the restart."
+    try {
+        foreach ($desktopId in $Audience.ids) {
+            $delivered = Send-LocalNotice -Id $desktopId -Message $message
+            if ($delivered -isnot [bool] -or -not $delivered) { return $false }
+        }
+    }
+    catch { return $false }
+    return $true
+}
+
+# The foreground client loads only the notification helpers from this
+# pinned file. No task, proof, restart API or verifier entry point is used.
+if ($NoticeFunctions -or -not $TaskId) { return }
+
+function Test-InstallationProgress {
+    param($Searcher, $Scope, [long]$BootAt, [long]$Now)
+
+    # History is newest first. A sticky flag across boots, an uninstall or
+    # a failed servicing event must never drive another restart.
+    $count = $Searcher.GetTotalHistoryCount()
+    for ($index = 0; $index -lt $count; $index += 32) {
+        $entries = $Searcher.QueryHistory($index, [Math]::Min(32, $count - $index))
+        foreach ($entry in $entries) {
+            $date = [DateTime]::SpecifyKind($entry.Date, [DateTimeKind]::Utc)
+            $at = ([DateTimeOffset]$date).ToUnixTimeMilliseconds()
+            if ($at -le $BootAt) { return $false }
+            if ($entry.UpdateIdentity.UpdateID -eq $Scope.updateId) {
+                return ($at -le $Now -and $entry.UpdateIdentity.RevisionNumber -eq $Scope.revision -and
+                    $entry.Operation -eq 1 -and $entry.ResultCode -eq 2 -and $entry.HResult -eq 0)
+            }
+        }
+    }
+    return $false
 }
 
 function Request-ServicingRestart {
@@ -271,15 +295,8 @@ function Invoke-UpdateVerification {
         if ($audience.ids.Count) {
             $notice = Send-VerificationStatus -Scope $scope -BootAt $bootAt -Status 'restart_notice'
             if ($notice -in 400, 401, 403, 410) { $Folder.DeleteTask($name, 0); return }
-            if ($notice -ne 204 -or -not (Test-RestartAudience $audience) -or
-                [DateTimeOffset]::UtcNow.AddSeconds(90).ToUnixTimeMilliseconds() -ge $scope.expiresAt) { return }
-            $message = "Approved Windows Update $($scope.updateId) revision $($scope.revision) needs another restart. Save your work. Windows may restart in 30 seconds. Applications can block the restart."
-            try {
-                foreach ($desktopId in $audience.ids) {
-                    if (-not (Send-LocalNotice -Id $desktopId -Message $message)) { return }
-                }
-            }
-            catch { return } # Leave verification active without a restart.
+            if ($notice -ne 204 -or [DateTimeOffset]::UtcNow.AddSeconds(90).ToUnixTimeMilliseconds() -ge $scope.expiresAt -or
+                -not (Send-RestartNotice -Audience $audience -Update $scope)) { return }
         }
         Start-Sleep -Seconds 30
         $now = [DateTimeOffset]::UtcNow.ToUnixTimeMilliseconds()
