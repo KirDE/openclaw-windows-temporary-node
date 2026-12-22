@@ -25,7 +25,8 @@ present on Windows 10/11: `Invoke-RestMethod`, one in-memory foreground script,
 and temporary `Start-Job` child processes for bounded command execution.
 
 The client keeps its session token only in process memory. Ordinary support
-creates no scheduled task. A separately approved Windows Update requires a
+creates no scheduled task. A desktop shortcut is created only with
+`-CreateShortcut` and never starts by itself. A separately approved Windows Update requires a
 reviewed local verifier and creates an expiring task. It checks one revision
 and can request further non-forced restarts only with explicit local permission.
 It never runs the Relay.
@@ -68,7 +69,11 @@ traffic still goes only to the explicitly supplied Gateway URL. The relay URL
 is deliberately not compiled into the client, so the same client works with
 every OpenClaw installation.
 
-The script asks for the single-use code with hidden input. Run PowerShell as
+The script asks for the single-use code with hidden input and allows three
+tries. Prompts follow the Windows display language in English, German or
+Russian. Use `-Language en`, `de` or `ru` to choose one. A command can be
+approved with `YES` or the displayed local word, `JA` or `ДА`. The Windows Update
+consent prompts are in English only. Run PowerShell as
 Administrator only when the requested repair actually needs elevation. For
 maximum assurance, download and inspect `Connect-TemporaryPowerShell.ps1`
 before running it instead of using the one-line form.
@@ -88,7 +93,9 @@ The plugin stores ephemeral state below
 `~/.openclaw/powershell-relay`) with owner-only permissions.
 
 For a complete installation, reverse-proxy, agent-operation, verification, and
-removal procedure, see [`INSTALL.md`](INSTALL.md).
+removal procedure, see [`INSTALL.md`](INSTALL.md). Its section 2 contains the
+operating rules for an OpenClaw agent. Version history is in
+[`CHANGELOG.md`](CHANGELOG.md).
 
 ## Operator workflow
 
@@ -134,6 +141,45 @@ Windows console is still open:
 ```bash
 node operator.mjs revoke --session <session-id>
 ```
+
+## Repairs with several restarts
+
+A restart always ends the session. Access never resumes by itself. For a user
+who finds the long command difficult, create a desktop shortcut during the
+first connection:
+
+```powershell
+$u = 'https://gateway.example.com/temporary-powershell'; & ([ScriptBlock]::Create((Invoke-RestMethod "$u/client.ps1"))) -RelayUrl $u -CreateShortcut
+```
+
+After each restart:
+
+1. The operator revokes the old session, because a restart may prevent the
+   client from closing it. Then the operator creates a new one with a code
+   that is easy to dictate:
+
+   ```bash
+   node operator.mjs revoke --session <old-session-id>
+   node operator.mjs create --simple-code --ttl-minutes 60
+   ```
+
+2. The user double-clicks **Temporary Support** on the desktop.
+3. The user types the nine digits, with or without spaces or dashes.
+
+The shortcut contains only the Relay address and an optional language. It
+downloads the current client from that Gateway and holds no code or token.
+It opens without administrator rights. If the repair needs them, the user
+right-clicks it and selects **Run as administrator**. Create it from a normal
+PowerShell window: an elevated window of another account uses that account's
+desktop. Security software may block shortcuts that start PowerShell. Do not
+disable it. Use the one-line command instead. The user deletes the shortcut
+when support is finished.
+
+A numeric code carries about 30 bits, so it expires after 10 minutes and all
+numeric codes share a limit of 20 wrong entries in 10 minutes. Beyond that the
+Gateway answers 429 even to a correct numeric code. Someone who can reach the
+Gateway can trigger this limit on purpose. Long codes keep working then. Create
+the code when the user is ready to type it.
 
 ## Auto Reconnect
 
@@ -319,8 +365,10 @@ remains general-purpose PowerShell outside this workflow.
 
 ## Security properties
 
-- Join codes carry about 96 bits of randomness, are stored only as SHA-256
-  hashes, are single-use, and expire.
+- Join codes are single-use, expire and are stored only as SHA-256 hashes.
+  Numeric codes from `--simple-code` are weaker. They last 10 minutes and share
+  a limit on wrong entries. Their hashes can be reversed by anyone who can read
+  the owner-only state directory.
 - Client bearer tokens are random, stored only as SHA-256 hashes, and revoked
   on close or operator action; bounded sessions also revoke on expiry.
 - Operator command submission is not available over HTTP.
@@ -357,7 +405,8 @@ openclaw plugins uninstall temporary-powershell-relay
 openclaw gateway restart
 ```
 
-Ordinary support leaves no Windows component. When retiring the update
+Ordinary support leaves no Windows component except the optional **Temporary
+Support** desktop shortcut, which the user can delete. When retiring the update
 workflow, remove the locally supplied verifier after its last task ends.
 
 ## License

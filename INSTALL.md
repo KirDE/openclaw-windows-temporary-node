@@ -68,6 +68,29 @@ Use the following as agent or workspace instructions:
 > Never claim screen control, background persistence, privilege escalation, or
 > file transfer.
 
+> For a repair that needs restarts, tell the user before the first one that the
+> session will end and that they will reconnect themselves:
+>
+> 1. At the first connection, give the user the client command with
+>    `-CreateShortcut`. Ask them to confirm that **Temporary Support** is on
+>    the desktop.
+> 2. Before each restart, note what is done and what comes next. Ask the user
+>    to save their work.
+> 3. After the restart, run `operator.mjs revoke` for the old session. An error
+>    can mean that the client already closed it. Check that `status` fails.
+> 4. When the user is back at the PC, run `operator.mjs create --simple-code`.
+>    The code lasts 10 minutes. Dictate it privately as three groups of three
+>    digits and ask the user to double-click the shortcut. If administrator
+>    rights are needed, ask for a right-click and **Run as administrator**.
+> 5. Use the new session ID from now on. Verify the enrolled computer and user
+>    again and check the result of the restart before continuing.
+> 6. When the repair is finished, ask the user to delete the shortcut.
+>
+> If the code is rejected, create a new one. If the client reports too many
+> wrong codes, create a session without `--simple-code`. If security software
+> blocks the shortcut, use the one-line command and leave that software enabled.
+> Never set up automatic start or stored credentials to avoid reconnecting.
+
 > For Windows Update, use the [single-update workflow](README.md#one-windows-update-from-a-temporary-session)
 > with the local client and verifier and the dedicated `windows-update` action.
 > Never queue an update as a script. The PC user can approve the exact
@@ -156,6 +179,9 @@ run this single line in Windows PowerShell 5.1 or PowerShell 7:
 $u = 'https://gateway.example.com/temporary-powershell'; & ([ScriptBlock]::Create((Invoke-RestMethod "$u/client.ps1"))) -RelayUrl $u
 ```
 
+For a repair with several restarts, add `-CreateShortcut` to the end of this
+line and follow [the restart steps](README.md#repairs-with-several-restarts).
+
 The user enters the one-time code at the hidden prompt and keeps the visible
 PowerShell window open. Run PowerShell as Administrator only when the agreed
 diagnostic or repair needs elevation.
@@ -218,4 +244,5 @@ openclaw plugins uninstall temporary-powershell-relay
 openclaw gateway restart
 ```
 
-Ordinary support installs no Windows component. The optional local verifier may be removed after the last update task expires.
+Ordinary support installs no Windows component. Delete the optional
+**Temporary Support** desktop shortcut if it was created. The optional local verifier may be removed after the last update task expires.

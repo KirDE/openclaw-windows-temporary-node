@@ -3,6 +3,16 @@
 Set-StrictMode -Version Latest
 $ErrorActionPreference = 'Stop'
 $source = Get-Content (Join-Path $PSScriptRoot '../Connect-TemporaryPowerShell.ps1') -Raw
+$tokens = $null
+$errors = $null
+$ast = [System.Management.Automation.Language.Parser]::ParseInput($source, [ref]$tokens, [ref]$errors)
+if ($errors.Count) { throw ($errors | Out-String) }
+$definition = $ast.Find({
+    param($node)
+    $node -is [System.Management.Automation.Language.FunctionDefinitionAst] -and $node.Name -eq 'Get-ClientText'
+}, $true)
+. ([ScriptBlock]::Create($definition.Extent.Text))
+$text = Get-ClientText -Name en
 $start = $source.IndexOf('$enrollment = $null', [StringComparison]::Ordinal)
 $client = [ScriptBlock]::Create($source.Substring($start))
 

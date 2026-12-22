@@ -49,6 +49,17 @@ test("serves the PowerShell client without caching", async (t) => {
   assert.doesNotMatch(client, /RelayUrl\s*=/u);
 });
 
+test("the numeric code limit is reported as 429", async (t) => {
+  const { handler } = await fixture(t);
+  const codes = [];
+  for (let index = 0; index < 21; index += 1) {
+    const res = new Response();
+    await handler(request("POST", "/temporary-powershell/v1/enroll", { joinCode: "123 456 789" }), res);
+    codes.push(res.statusCode);
+  }
+  assert.deepEqual(codes, [...Array(20).fill(400), 429]);
+});
+
 test("trusted enrollment advertises no expiry and no confirmation", async (t) => {
   const { store, handler } = await fixture(t);
   const created = await store.createSession({ ttlMs: null, requiresApproval: false });
