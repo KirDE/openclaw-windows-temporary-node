@@ -100,3 +100,88 @@ Invoke-DeliveryTest -Replies local -Expected 'enroll poll prompt run post close'
 Invoke-DeliveryTest -NoExpiry -Replies offline -Expected 'enroll poll prompt run post close'
 Invoke-DeliveryTest -Approval $false -Replies offline -Expected 'enroll poll run post close'
 Invoke-DeliveryTest -Approval $false -NoExpiry -Replies offline -Expected 'enroll poll run post close'
+
+# Run the real foreground loop with a stub for the approved installation.
+# The receipt survives loss of its ACK, even though saving it ends the session.
+function Invoke-RebootDeliveryTest {
+    param([string]$Loss, [bool]$Trusted = $true)
+
+    $base = 'https://relay.invalid'
+    $clientInfo = @{}
+    $isAdmin = $true
+    $joinCode = 'fixture'
+    $updateConsent = @{}
+    $now = [DateTimeOffset]::UtcNow.ToUnixTimeMilliseconds()
+    $session = [pscustomobject]@{
+        sessionId = 'test'
+        clientToken = 'fixture'
+        requiresApproval = -not $Trusted
+        expiresAt = if ($Trusted) { $null } else { $now + 120000 }
+        pollSeconds = 2
+    }
+    $update = [pscustomobject]@{ id = 'a' * 24; kind = 'windows-update'; expiresAt = $now + 60000 }
+    $events = [Collections.Generic.List[string]]::new()
+    $posts = [Collections.Generic.List[string]]::new()
+    $state = @{ saved = 0 }
+    function Read-Host { throw 'Unexpected second prompt' }
+    function Invoke-ApprovedWindowsUpdate {
+        param($Command, $IsAdmin, $Base, $SessionId, $Headers, $Consent)
+        $events.Add('install')
+        return @{ commandId = $Command.id; status = 'reboot_required' }
+    }
+    function Start-Sleep {
+        param($Seconds)
+        if ($Seconds -ne 2 -or $posts.Count -ne 1) { throw 'Unexpected wait' }
+        $events.Add('wait')
+        if ($Loss -eq 'expired') { $update.expiresAt = 1 }
+    }
+    function Invoke-RelayJson {
+        param($Method, $Uri, $Headers, $Body)
+        if ($Uri -eq "$base/v1/enroll") { return $session }
+        if ($Headers.Authorization -ne 'Bearer fixture') { throw 'Changed credential' }
+        if ($Uri -eq "$base/v1/commands?session=test" -and $Method -eq 'GET') {
+            $events.Add('poll')
+            if ($events.Count -gt 1) { throw 'Unexpected poll' }
+            return $update
+        }
+        if ($Uri -eq "$base/v1/close?session=test") { $events.Add('close'); return }
+        if ($Uri -ne "$base/v1/results?session=test" -or $Method -ne 'POST') { throw 'Unexpected HTTP call' }
+        $events.Add('post')
+        $posts.Add(($Body | ConvertTo-Json -Compress))
+        if ($posts.Count -eq 1) {
+            if ($Loss -eq 'after') { $state.saved++; throw [TimeoutException]::new('ACK lost') }
+            if ($Loss -eq 'empty') { return }
+            throw [Net.WebException]::new('Request lost')
+        }
+        if ($Loss -eq 'revoked') {
+            $failure = [Exception]::new('Revoked')
+            $failure | Add-Member NoteProperty Response ([pscustomobject]@{ StatusCode = 401 })
+            throw $failure
+        }
+        if (!$state.saved) { $state.saved++ }
+        return [pscustomobject]@{ ok = $true }
+    }
+
+    $failureMessage = ''
+    try { & $client 3>$null 6>$null }
+    catch { $failureMessage = $_.Exception.Message }
+    $expected = 'poll install post wait post'
+    if ($Loss -eq 'expired') { $expected = 'poll install post wait close' }
+    if ($Loss -eq 'revoked') { $expected += ' close' }
+    $stopped = $Loss -in 'expired', 'revoked'
+    if (($events -join ' ') -ne $expected -or $state.saved -ne [int](-not $stopped) -or
+        [bool]$failureMessage -ne $stopped) {
+        throw "$Loss, trusted=$Trusted, events [$events], saved $($state.saved). $failureMessage"
+    }
+    $first = $posts[0] | ConvertFrom-Json
+    if ($first.status -ne 'reboot_required' -or $first.commandId -ne $update.id) { throw 'Wrong handoff' }
+    foreach ($post in $posts) {
+        if ($post -cne $posts[0]) { throw 'Changed handoff' }
+    }
+}
+
+foreach ($trusted in $true, $false) {
+    foreach ($loss in 'before', 'after', 'empty', 'expired', 'revoked') {
+        Invoke-RebootDeliveryTest -Loss $loss -Trusted $trusted
+    }
+}

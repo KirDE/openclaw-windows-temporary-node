@@ -139,3 +139,118 @@ test("enrollment, polling, result and close require the client token", async (t)
   assert.equal(closeRes.statusCode, 200);
   await assert.rejects(() => store.authenticate(enrollment.sessionId, enrollment.clientToken), /ENOENT/u);
 });
+
+test("Windows Update uses one authenticated handoff and returns a receipt after session deletion", async (t) => {
+  const { store, handler } = await fixture(t);
+  const { session: { id }, joinCode } = await store.createSession({ requiresApproval: false, ttlMs: null });
+  const { clientToken } = await store.enroll(joinCode, { windowsUpdate: true });
+  const command = await store.enqueueWindowsUpdate(id, "12345678-9abc-4def-8123-456789012345", 42);
+  const start = { commandId: command.id, updateId: command.updateId, revision: 42 };
+  const outcome = { commandId: command.id, status: "reboot_required" };
+
+  async function send(route, body, expected, token = clientToken) {
+    const res = new Response();
+    await handler(request(body ? "POST" : "GET", `/temporary-powershell/v1/${route}?session=${id}`,
+      body, { authorization: `Bearer ${token}` }), res);
+    assert.equal(res.statusCode, expected);
+    if (expected === 200) return res.json();
+  }
+
+  await send("commands", null, 401, "wrong");
+  await send("windows-update/start", start, 401);
+  assert.deepEqual(await send("commands", null, 200), command);
+  assert.equal(Object.hasOwn(command, "script"), false);
+  await send("commands", null, 204);
+  await send("windows-update/start", start, 401, "wrong");
+  await send("results", outcome, 400);
+  await send("windows-update/start", { ...start, revision: 43 }, 400);
+  await send("windows-update/start", { ...start, script: "unexpected" }, 400);
+  await send("windows-update/start", start, 400);
+  const preparation = { ...start, bootAt: command.createdAt - 10000 };
+  await send("windows-update/prepare", preparation, 401, "wrong");
+  await send("windows-update/prepare", { ...preparation, revision: 99 }, 400);
+  const { proof } = await send("windows-update/prepare", preparation, 200);
+  await send("windows-update/prepare", preparation, 400);
+  await send("windows-update/start", start, 400);
+  await send("commands", null, 401, proof);
+  const probe = { ...preparation, sessionId: id, status: "ready" };
+  async function report(body, key = proof, headers = {}) {
+    const res = new Response();
+    await handler(request("POST", "/temporary-powershell/v1/windows-update/report", body,
+      { "x-update-proof": key, ...headers }), res);
+    if (res.statusCode === 204) assert.equal(res.chunks.length, 0);
+    return res.statusCode;
+  }
+  assert.equal(await report(probe, clientToken), 401);
+  assert.equal(await report(probe, proof, { authorization: `Bearer ${clientToken}` }), 401);
+  assert.equal(await report({ ...probe, bootAt: probe.bootAt + 1 }), 400);
+  assert.equal(await report({ ...probe, script: "bad" }), 400);
+  assert.equal(await report(probe), 204);
+  assert.equal(await report(probe), 400);
+  assert.deepEqual(await send("windows-update/start", start, 200), { commandId: command.id, expiresAt: command.expiresAt });
+  assert.equal((await store.windowsUpdateStatus(id)).status, "maintenance");
+  await send("windows-update/start", start, 400);
+  await send("commands", null, 204);
+  await send("results", outcome, 401, "wrong");
+  await send("results", { ...outcome, status: "ok" }, 400);
+  await send("results", { ...outcome, status: "denied" }, 400);
+  await send("results", { ...outcome, output: "unexpected" }, 400);
+  await send("results", { ...outcome, commandId: "0".repeat(24) }, 400);
+  await send("results", outcome, 200); // ACK lost after receipt publication and session deletion.
+  await send("commands", null, 401);
+  await send("results", { ...outcome, status: "verified" }, 401);
+  await assert.rejects(store.readSession(id), /ENOENT/u);
+  const receipt = await new RelayStore(store.root).windowsUpdateStatus(id);
+  assert.deepEqual(receipt, { ...command, status: "reboot_required", completedAt: receipt.completedAt });
+  assert.ok(receipt.completedAt >= command.createdAt);
+  t.mock.method(Date, "now", () => receipt.completedAt + 120000);
+  await send("results", outcome, 401, "wrong");
+  await send("results", outcome, 401, proof);
+  await send("results", { ...outcome, commandId: "0".repeat(24) }, 401);
+  await send("results", { ...outcome, output: "extra" }, 401);
+  assert.deepEqual(await send("results", outcome, 200), { ok: true });
+  assert.deepEqual(await store.windowsUpdateStatus(id), receipt);
+  await send("commands", null, 401);
+  await send("windows-update/start", start, 401);
+  await send("close", {}, 401);
+  await assert.rejects(store.readSession(id), /ENOENT/u);
+  const final = { ...probe, status: "verified", bootAt: receipt.completedAt + 60000 };
+  assert.equal(await report(final, clientToken), 401);
+  assert.equal(await report({ ...final, commandId: "0".repeat(24) }), 400);
+  assert.equal(await report({ ...final, revision: 43 }), 400);
+  assert.equal(await report({ ...final, status: "ok" }), 400);
+  assert.equal(await report({ ...final, bootAt: probe.bootAt }), 400);
+  assert.equal(await report({ ...final, bootAt: Date.now() + 1 }), 400);
+  assert.equal(await report({ ...final, output: "injected" }), 400);
+  assert.equal(await report(final), 204);
+  await send("results", outcome, 401);
+  assert.equal(await report({ ...final, status: "unverified" }), 401);
+  assert.deepEqual(await store.windowsUpdateStatus(id),
+    { ...command, status: "verified", bootAt: final.bootAt, completedAt: Date.now() });
+  await send("commands", null, 401, proof);
+});
+
+test("lost script ACK across update reservation preserves the pending update", async (t) => {
+  const { store, handler } = await fixture(t);
+  const { session: { id }, joinCode } = await store.createSession();
+  const { clientToken } = await store.enroll(joinCode, { windowsUpdate: true });
+  const command = await store.enqueueCommand(id, "Get-Date");
+  const result = { commandId: command.id, status: "ok", output: "done" };
+  const url = `/temporary-powershell/v1/results?session=${id}`;
+  async function send(body, token = clientToken) {
+    const response = new Response();
+    await handler(request("POST", url, body, { authorization: `Bearer ${token}` }), response);
+    return response.statusCode;
+  }
+  assert.equal(await send(result), 200);
+  const update = await store.enqueueWindowsUpdate(id, "12345678-9abc-4def-8123-456789012345", 42);
+  assert.equal(await send(result, "wrong"), 401);
+  assert.equal(await send(result), 200);
+  assert.equal(await send({ ...result, output: "changed" }), 400);
+  assert.equal(await send({ ...result, commandId: "b".repeat(24) }), 400);
+  assert.deepEqual(await store.nextCommand(id, clientToken), update);
+  assert.equal(await send(result), 200);
+  assert.equal(await store.nextCommand(id, clientToken), null);
+  assert.equal((await store.windowsUpdateStatus(id)).status, "pending");
+  assert.equal((await store.readResult(id, command.id)).output, "done");
+});

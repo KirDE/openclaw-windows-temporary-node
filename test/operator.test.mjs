@@ -1,3 +1,4 @@
+import { RelayStore } from "../server/state.mjs";
 import assert from "node:assert/strict";
 import { execFile as execFileCallback } from "node:child_process";
 import { mkdtemp, rm } from "node:fs/promises";
@@ -52,4 +53,35 @@ test("operator rejects contradictory expiry options", async (t) => {
     ], { env }),
     /cannot be combined/u,
   );
+});
+
+test("operator can request only an exact update and read the outcome after close", async (t) => {
+  const env = await fixture(t);
+  const store = new RelayStore(env.OPENCLAW_POWERSHELL_RELAY_DIR);
+  const { session: { id }, joinCode } = await store.createSession();
+  const { clientToken } = await store.enroll(joinCode, { windowsUpdate: true });
+  const args = [operatorPath, "windows-update", "--session", id,
+    "--update-id", "12345678-9ABC-4DEF-8123-456789012345", "--revision", "42"];
+  for (const extra of ["--command-file", "--no-confirmation", "--url", "--timeout-seconds"]) {
+    await assert.rejects(execFile(process.execPath, [...args, extra, "bad"], { env }), /Invalid/u);
+  }
+  const command = JSON.parse((await execFile(process.execPath, args, { env })).stdout);
+  assert.equal(command.status, "pending");
+  assert.equal(command.updateId, args[5].toLowerCase());
+  assert.equal(command.revision, 42);
+  const sessionStatus = async () => JSON.parse((await execFile(process.execPath,
+    [operatorPath, "status", "--session", id], { env })).stdout);
+  assert.equal((await sessionStatus()).mode, "temporary");
+  await store.nextCommand(id, clientToken);
+  const start = { commandId: command.id, updateId: command.updateId, revision: 42 };
+  const prepare = { ...start, bootAt: command.createdAt - 10000 };
+  const { proof } = await store.prepareWindowsUpdate(id, clientToken, prepare);
+  await store.reportWindowsUpdate(proof, { ...prepare, sessionId: id, status: "ready" });
+  await store.startWindowsUpdate(id, clientToken, start);
+  assert.equal((await sessionStatus()).mode, "maintenance");
+  await store.saveResult(id, clientToken, { commandId: command.id, status: "not_ready" });
+  const status = JSON.parse((await execFile(process.execPath,
+    [operatorPath, "windows-update-status", "--session", id], { env })).stdout);
+  assert.equal(status.status, "not_ready");
+  assert.equal(status.id, command.id);
 });

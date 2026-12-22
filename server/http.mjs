@@ -83,6 +83,24 @@ export function createRelayHandler({ store = new RelayStore(), routeBase = "/tem
         }
         return true;
       }
+      if (req.method === "POST" && url.pathname === `${base}/v1/windows-update/prepare`) {
+        const sessionId = url.searchParams.get("session") ?? "";
+        json(res, 200, await store.prepareWindowsUpdate(sessionId, bearer(req), await readJson(req)));
+        return true;
+      }
+      if (req.method === "POST" && url.pathname === `${base}/v1/windows-update/report`) {
+        if (url.search || req.headers.authorization) throw new Error("Unauthorized");
+        await store.reportWindowsUpdate(req.headers["x-update-proof"], await readJson(req));
+        res.statusCode = 204;
+        res.setHeader("cache-control", "no-store");
+        res.end();
+        return true;
+      }
+      if (req.method === "POST" && url.pathname === `${base}/v1/windows-update/start`) {
+        const sessionId = url.searchParams.get("session") ?? "";
+        json(res, 200, await store.startWindowsUpdate(sessionId, bearer(req), await readJson(req)));
+        return true;
+      }
       if (req.method === "POST" && url.pathname === `${base}/v1/results`) {
         const sessionId = url.searchParams.get("session") ?? "";
         await store.saveResult(sessionId, bearer(req), await readJson(req));

@@ -80,3 +80,131 @@ test("scripts and result payloads are bounded", async (t) => {
     /1 MiB/u,
   );
 });
+
+const updateId = "12345678-9abc-4def-8123-456789012345";
+
+test("Windows Update requires a capable client, exact identity and exclusive admission", async (t) => {
+  const store = await fixture(t);
+  const legacy = await store.createSession();
+  await assert.rejects(store.enqueueWindowsUpdate(legacy.session.id, updateId, 42), /not connected/u);
+  await store.enroll(legacy.joinCode);
+  await assert.rejects(store.enqueueWindowsUpdate(legacy.session.id, updateId, 42), /does not support/u);
+  const { session: { id, expiresAt }, joinCode } = await store.createSession();
+  const { clientToken } = await store.enroll(joinCode, { windowsUpdate: true });
+  for (const [guid, revision] of [["bad", 1], [updateId, 0], [updateId, 2147483648], [updateId, "42"], [updateId, 1.5]]) {
+    await assert.rejects(store.enqueueWindowsUpdate(id, guid, revision), /Invalid/u);
+  }
+  const command = await store.enqueueCommand(id, "Get-Date");
+  await assert.rejects(store.enqueueWindowsUpdate(id, updateId, 42), /empty queue/u);
+  await store.saveResult(id, clientToken, { commandId: command.id, status: "ok" });
+  const update = await store.enqueueWindowsUpdate(id, updateId, 42);
+  assert.equal(update.expiresAt, expiresAt);
+  await assert.rejects(store.enqueueCommand(id, "Get-Date"), /reserved/u);
+  await assert.rejects(store.enqueueWindowsUpdate(id, updateId, 43), /reserved/u);
+  await store.nextCommand(id, clientToken);
+  await assert.rejects(store.saveResult(id, clientToken, { commandId: update.id, status: "verified" }), /Invalid/u);
+  await store.saveResult(id, clientToken, { commandId: update.id, status: "denied" });
+  assert.equal((await store.windowsUpdateStatus(id)).status, "denied");
+  await assert.rejects(store.authenticate(id, clientToken), /ENOENT/u);
+});
+
+test("concurrent operators cannot mix scripts with an update", async (t) => {
+  const store = await fixture(t);
+  const { session: { id }, joinCode } = await store.createSession();
+  await store.enroll(joinCode, { windowsUpdate: true });
+  const results = await Promise.allSettled([
+    new RelayStore(store.root).enqueueCommand(id, "Get-Date"),
+    store.enqueueWindowsUpdate(id, updateId, 42),
+  ]);
+  assert.equal(results.filter(r => r.status === "fulfilled").length, 1);
+  assert.match(results.find(r => r.status === "rejected").reason.message, /busy|reserved|empty queue/u);
+});
+
+test("close or revoke during approval leaves no command channel or success", async (t) => {
+  const store = await fixture(t);
+  for (const action of ["close", "revoke"]) {
+    const { session: { id }, joinCode } = await store.createSession();
+    const { clientToken } = await store.enroll(joinCode, { windowsUpdate: true });
+    const update = await store.enqueueWindowsUpdate(id, updateId, 42);
+    await store.nextCommand(id, clientToken);
+    await store[action](id, clientToken);
+    await assert.rejects(store.startWindowsUpdate(id, clientToken, { commandId: update.id, updateId, revision: 42 }), /ENOENT/u);
+    assert.equal((await store.windowsUpdateStatus(id)).status, "interrupted");
+  }
+});
+
+test("even trusted sessions and retained receipts expire within 24 hours", async (t) => {
+  const store = await fixture(t);
+  const clock = t.mock.method(Date, "now", () => 1800000000000);
+  const ids = [];
+  for (const complete of [true, false]) {
+    const { session: { id }, joinCode } = await store.createSession({ ttlMs: null, requiresApproval: false });
+    const { clientToken } = await store.enroll(joinCode, { windowsUpdate: true });
+    const update = await store.enqueueWindowsUpdate(id, updateId, 42);
+    assert.equal(update.expiresAt, Date.now() + 86400000);
+    await store.nextCommand(id, clientToken);
+    const start = { commandId: update.id, updateId, revision: 42 };
+    if (complete) {
+      const prepare = { ...start, bootAt: update.createdAt - 10000 };
+      const { proof } = await store.prepareWindowsUpdate(id, clientToken, prepare);
+      await store.reportWindowsUpdate(proof, { ...prepare, sessionId: id, status: "ready" });
+      const starts = await Promise.allSettled([store.startWindowsUpdate(id, clientToken, start),
+        new RelayStore(store.root).startWindowsUpdate(id, clientToken, start)]);
+      assert.equal(starts.filter(r => r.status === "fulfilled").length, 1);
+      await store.saveResult(id, clientToken, { commandId: update.id, status: "verified" });
+      assert.equal((await store.windowsUpdateStatus(id)).status, "verified");
+    }
+    ids.push(id);
+    if (!complete) {
+      clock.mock.mockImplementation(() => update.expiresAt);
+      await assert.rejects(store.startWindowsUpdate(id, clientToken, start), /expired/u);
+      await assert.rejects(store.nextCommand(id, clientToken), /expired/u);
+    }
+  }
+  await store.pruneExpired();
+  for (const id of ids) await assert.rejects(store.windowsUpdateStatus(id), /ENOENT/u);
+});
+
+test("startup consent is scoped to the exact revision and cannot extend the window", async (t) => {
+  const store = await fixture(t);
+  const { session: { id }, joinCode } = await store.createSession({ ttlMs: null, requiresApproval: false });
+  const updateConsent = { updateId, revision: 42, until: Date.now() + 900000 };
+  await store.enroll(joinCode, { windowsUpdate: true, updateConsent });
+  await assert.rejects(store.enqueueWindowsUpdate(id, updateId, 43), /consent/u);
+  await assert.rejects(store.enqueueWindowsUpdate(id, updateId.replace("123", "abc"), 42), /consent/u);
+  const update = await store.enqueueWindowsUpdate(id, updateId, 42);
+  assert.equal(update.expiresAt, updateConsent.until);
+});
+
+test("post-reboot authority ends on revoke or expiry, including after relay deletion", async (t) => {
+  const store = await fixture(t);
+  let now = 1800000000000;
+  t.mock.method(Date, "now", () => now);
+  for (const action of ["revoked", "expired", "unverified"]) {
+    const { session: { id }, joinCode } = await store.createSession();
+    const { clientToken } = await store.enroll(joinCode, { windowsUpdate: true });
+    const update = await store.enqueueWindowsUpdate(id, updateId, 42);
+    await store.nextCommand(id, clientToken);
+    const start = { commandId: update.id, updateId, revision: 42 };
+    const prepare = { ...start, bootAt: now - 10000 };
+    const { proof } = await store.prepareWindowsUpdate(id, clientToken, prepare);
+    await store.reportWindowsUpdate(proof, { ...prepare, sessionId: id, status: "ready" });
+    await store.startWindowsUpdate(id, clientToken, start);
+    const report = { ...start, sessionId: id, status: "unverified", bootAt: now + 500 };
+    await assert.rejects(store.reportWindowsUpdate(proof, report), /Unauthorized/u);
+    await store.saveResult(id, clientToken, { commandId: update.id, status: "reboot_required" });
+    now += 1000;
+    if (action === "revoked") {
+      await store.revoke(id);
+      assert.equal((await store.windowsUpdateStatus(id)).status, "interrupted");
+    } else if (action === "expired") {
+      now = update.expiresAt;
+    } else {
+      await store.reportWindowsUpdate(proof, report);
+      assert.equal((await store.windowsUpdateStatus(id)).status, "unverified");
+    }
+    await assert.rejects(store.reportWindowsUpdate(proof, { ...report, status: "verified" }), /Unauthorized/u);
+    await assert.rejects(store.saveResult(id, clientToken, { commandId: update.id, status: "reboot_required" }),
+      /Unauthorized|ENOENT/u);
+  }
+});
