@@ -1,10 +1,11 @@
 #!/usr/bin/env node
 import { readFile } from "node:fs/promises";
+import { connectCommand, parseRelayUrl } from "./server/join-code.mjs";
 import { RelayStore } from "./server/state.mjs";
 
 function usage() {
   console.error(`Usage:
-  node operator.mjs create [--ttl-minutes 30 | --no-expiry] [--no-confirmation] [--simple-code] [--timeout-seconds 120]
+  node operator.mjs create [--ttl-minutes 30 | --no-expiry] [--no-confirmation] [--simple-code | --relay-url <https-url>] [--timeout-seconds 120]
   node operator.mjs status --session <id>
   node operator.mjs windows-update --session <id> --update-id <guid> --revision <number>
   node operator.mjs windows-update-status --session <id>
@@ -52,6 +53,10 @@ try {
     if (options["simple-code"] !== undefined && options["simple-code"] !== true) {
       throw new Error("--simple-code takes no value");
     }
+    const relayUrl = options["relay-url"] === undefined ? undefined : parseRelayUrl(options["relay-url"]);
+    if (relayUrl && options["simple-code"]) {
+      throw new Error("--relay-url uses a long code and cannot be combined with --simple-code");
+    }
     const ttlMinutes = options["no-expiry"] ? null : integer(options["ttl-minutes"], 30);
     const commandTimeoutSeconds = integer(options["timeout-seconds"], 120);
     const { session, joinCode } = await store.createSession({
@@ -66,6 +71,7 @@ try {
       expiresAt: session.expiresAt === null ? null : new Date(session.expiresAt).toISOString(),
       joinCodeExpiresAt: new Date(session.joinExpiresAt).toISOString(),
       requiresApproval: session.requiresApproval,
+      connectCommand: relayUrl && connectCommand(relayUrl, joinCode),
     }));
   } else if (action === "status") {
     if (!options.session) throw new Error("--session is required");

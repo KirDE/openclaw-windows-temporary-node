@@ -56,8 +56,8 @@ Use the following as agent or workspace instructions:
 > For authorized temporary Windows support, use the
 > `temporary-powershell-relay` plugin. Create bounded, approval-gated sessions
 > by default; use `--no-expiry --no-confirmation` only when the computer owner
-> explicitly authorizes trusted access. Deliver join codes only to the
-> requesting user in private;
+> explicitly authorizes trusted access. Deliver join codes and connect
+> commands only to the requesting user in private;
 > verify the enrolled computer, user, PowerShell version, and administrator
 > status before sending commands. Put command text in an owner-only temporary
 > file, never in CLI arguments. Send commands only through `operator.mjs exec`.
@@ -82,6 +82,9 @@ Use the following as agent or workspace instructions:
 >    The code lasts 10 minutes. Dictate it privately as three groups of three
 >    digits and ask the user to double-click the shortcut. If administrator
 >    rights are needed, ask for a right-click and **Run as administrator**.
+>    If the user reads your messages on that PC, you can instead run
+>    `operator.mjs create --relay-url URL` and send the returned
+>    `connectCommand` privately. Never put a code into the shortcut.
 > 5. Use the new session ID from now on. Verify the enrolled computer and user
 >    again and check the result of the restart before continuing.
 > 6. When the repair is finished, ask the user to delete the shortcut.
@@ -120,6 +123,11 @@ node operator.mjs create --ttl-minutes 30 --timeout-seconds 120
 The output contains a session ID and a single-use join code. Keep the session
 ID local. Send the join code only through a private channel to the authorized
 Windows user; never post it in a group, issue, ticket, or log.
+
+Add `--relay-url https://gateway.example.com/temporary-powershell` to also get
+`connectCommand`, a complete command with the code inside. Treat it like the
+code itself. Compare the computer name in `status` with the user before sending
+commands, because whoever runs the command first is connected.
 
 For an explicitly authorized trusted session that has no runtime expiry and
 runs commands without `YES`, use:

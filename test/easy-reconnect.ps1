@@ -32,11 +32,11 @@ if ((Get-ClientText -Name ru).yes -cne $russianYes -or (Get-ClientText -Name de)
 if ((Get-ClientText -Name fr).yes -cne 'YES') { throw 'Unknown languages must fall back to English' }
 
 # Code entry: three tries, and no retry when a new code cannot help.
-$enroll = $source.Substring($source.IndexOf('$joinCode = Read-SupportCode', [StringComparison]::Ordinal))
+$enroll = $source.Substring($source.IndexOf('if (-not $JoinCode)', [StringComparison]::Ordinal))
 $enroll = $enroll.Substring(0, $enroll.IndexOf('$sessionId = [string]', [StringComparison]::Ordinal))
 $enroll = [ScriptBlock]::Create($enroll + '; $enrollment')
 function Test-CodeEntry {
-    param([string[]]$Replies, [int]$Prompts, [string]$Failure, $Consent)
+    param([string[]]$Replies, [int]$Prompts, [string]$Failure, $Consent, [string]$JoinCode)
     $text = $english
     $base = 'https://relay.invalid'
     $clientInfo = @{}
@@ -45,7 +45,8 @@ function Test-CodeEntry {
     function Read-SupportCode { $count.prompts++; return "code $($count.prompts)" }
     function Invoke-RelayJson {
         param($Method, $Uri, $Body)
-        if ($Method -ne 'POST' -or $Uri -ne "$base/v1/enroll" -or $Body.joinCode -ne "code $($count.prompts)") { throw 'Bad request' }
+        if ($Method -ne 'POST' -or $Uri -ne "$base/v1/enroll" -or 
+            $Body.joinCode -ne $(if ($count.prompts) { "code $($count.prompts)" } else { 'from command' })) { throw 'Bad request' }
         $reply = $Replies[$count.posts++]
         if ($reply -eq 'ok') { return @{ sessionId = 'test' } }
         $exception = [Exception]::new("status $reply")
@@ -61,6 +62,9 @@ function Test-CodeEntry {
 Test-CodeEntry -Replies ok -Prompts 1
 Test-CodeEntry -Replies 400, 400, ok -Prompts 3
 Test-CodeEntry -Replies 400, 400, 400 -Prompts 3 -Failure $english.codeRejected
+Test-CodeEntry -JoinCode 'from command' -Replies ok -Prompts 0
+Test-CodeEntry -JoinCode 'from command' -Replies 400, ok -Prompts 1
+Test-CodeEntry -JoinCode 'from command' -Replies 400, 400, 400 -Prompts 2 -Failure $english.codeRejected
 Test-CodeEntry -Replies 400, 429 -Prompts 2 -Failure $english.codeBlocked
 Test-CodeEntry -Replies offline -Prompts 1 -Failure ($english.noConnection -f 'status offline')
 Test-CodeEntry -Replies 400 -Prompts 1 -Consent @{ revision = 1 } -Failure 'status 400'

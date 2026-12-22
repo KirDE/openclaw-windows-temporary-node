@@ -1,5 +1,20 @@
 # Changelog
 
+## 0.5.0 - 2026-12-22
+
+### Added
+
+- `operator.mjs create --relay-url <url>` also returns `connectCommand`, a
+  complete PowerShell command with the single-use code inside. The user pastes
+  it and types nothing else.
+- The client accepts `-JoinCode`. If the code is rejected, it asks for a new
+  one. The desktop shortcut never contains a code.
+
+### Upgrade
+
+Update the Gateway plugin before you send these commands. They download the
+client from the Gateway, and older versions do not know `-JoinCode`.
+
 ## 0.4.0 - 2026-12-22
 
 ### Added
