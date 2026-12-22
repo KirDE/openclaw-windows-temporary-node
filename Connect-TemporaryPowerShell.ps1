@@ -82,7 +82,7 @@ $pollSeconds = [Math]::Max(1, [int]$enrollment.pollSeconds)
 $approvalProperty = $enrollment.PSObject.Properties['requiresApproval']
 $requiresApproval = if ($null -eq $approvalProperty) { $true } else { [bool]$approvalProperty.Value }
 $headers = @{ Authorization = "Bearer $clientToken" }
-$resultCache = @{}
+$retryResults = $requiresApproval -and $null -ne $enrollment.expiresAt
 
 Write-Host "`nTemporary support session connected." -ForegroundColor Green
 Write-Host "Computer: $($env:COMPUTERNAME) | User: $($env:USERNAME) | Administrator: $isAdmin"
@@ -121,12 +121,6 @@ try {
         }
 
         $commandId = [string]$commandIdProperty.Value
-        if ($resultCache.ContainsKey($commandId)) {
-            Invoke-RelayJson -Method POST -Uri "$base/v1/results?session=$sessionId" -Headers $headers -Body $resultCache[$commandId] | Out-Null
-            $resultCache.Remove($commandId)
-            continue
-        }
-
         Write-Host "`n----- Proposed PowerShell command -----" -ForegroundColor Cyan
         Write-Host ([string]$command.script)
         Write-Host "----- Timeout: $([int]$command.timeoutSeconds) seconds -----" -ForegroundColor Cyan
@@ -162,9 +156,45 @@ try {
         if ([Text.Encoding]::UTF8.GetByteCount([string]$result.output) -gt 900KB) {
             $result.output = ([string]$result.output).Substring(0, 800000) + "`n[output truncated by client]"
         }
-        $resultCache[$commandId] = $result
-        Invoke-RelayJson -Method POST -Uri "$base/v1/results?session=$sessionId" -Headers $headers -Body $result | Out-Null
-        $resultCache.Remove($commandId)
+
+        # A retry must send the same result before polling again. The relay
+        # acknowledges duplicate command IDs if the first response was lost.
+        $retrySeconds = $pollSeconds
+        while ($true) {
+            try {
+                $ack = Invoke-RelayJson -Method POST -Uri "$base/v1/results?session=$sessionId" -Headers $headers -Body $result
+                if (-not $retryResults) { break }
+                if ($null -ne $ack -and $ack.PSObject.Properties['ok'] -and $ack.ok -is [bool] -and $ack.ok) {
+                    break
+                }
+            }
+            catch {
+                if (-not $retryResults) { throw }
+                try { $statusCode = [int]$_.Exception.Response.StatusCode } catch { $statusCode = 0 }
+                if ($statusCode -in 400, 401, 403) {
+                    throw 'The temporary support session expired or was revoked.'
+                }
+                if ($statusCode -eq 0) {
+                    if ($_.Exception -isnot [Net.WebException] -and
+                        $_.Exception -isnot [IO.IOException] -and
+                        $_.Exception -isnot [OperationCanceledException] -and
+                        $_.Exception -isnot [TimeoutException] -and
+                        $_.Exception -isnot [Net.Http.HttpRequestException]) { throw }
+                }
+                elseif ($statusCode -notin 408, 429 -and $statusCode -lt 500) {
+                    throw 'The relay rejected the command result.'
+                }
+            }
+            if ([DateTimeOffset]::UtcNow.ToUnixTimeMilliseconds() -ge $enrollment.expiresAt) {
+                throw 'The temporary support session expired.'
+            }
+            Write-Warning "Result delivery unconfirmed. Retrying in $retrySeconds seconds. Press Ctrl+C to end access."
+            Start-Sleep -Seconds $retrySeconds
+            if ([DateTimeOffset]::UtcNow.ToUnixTimeMilliseconds() -ge $enrollment.expiresAt) {
+                throw 'The temporary support session expired.'
+            }
+            $retrySeconds = [Math]::Min(30, 2 * $retrySeconds)
+        }
         Write-Host "Command result returned: $($result.status)" -ForegroundColor Gray
     }
 }

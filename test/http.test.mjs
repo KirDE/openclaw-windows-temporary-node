@@ -84,6 +84,34 @@ test("returns an empty successful response while no command is queued", async (t
   assert.equal(Buffer.concat(pollRes.chunks).length, 0);
 });
 
+test("a lost result acknowledgement can be retried only in the active authenticated session", async (t) => {
+  const { store, handler } = await fixture(t);
+  const { session, joinCode } = await store.createSession();
+  const { clientToken } = await store.enroll(joinCode);
+  const command = await store.enqueueCommand(session.id, "Get-Date");
+  const url = `/temporary-powershell/v1/results?session=${session.id}`;
+  const headers = { authorization: `Bearer ${clientToken}` };
+  const result = { commandId: command.id, status: "ok", output: "done" };
+  async function post(body, auth = headers) {
+    const res = new Response();
+    await handler(request("POST", url, body, auth), res);
+    return res;
+  }
+
+  await post(result); // The response never reaches the client.
+  const saved = await store.readResult(session.id, command.id);
+  assert.equal(saved.output, "done");
+  assert.equal(await store.nextCommand(session.id, clientToken), null);
+  assert.equal((await post(result, {})).statusCode, 401);
+  const retry = await post(result);
+  assert.equal(retry.statusCode, 200);
+  assert.deepEqual(retry.json(), { ok: true });
+  await post({ ...result, output: "replacement" });
+  assert.deepEqual(await store.readResult(session.id, command.id), saved);
+  await store.revoke(session.id);
+  assert.equal((await post(result)).statusCode, 401);
+});
+
 test("enrollment, polling, result and close require the client token", async (t) => {
   const { store, handler } = await fixture(t);
   const created = await store.createSession();
