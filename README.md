@@ -117,7 +117,25 @@ After enrollment, the trusted session remains active until the Windows user
 presses `Ctrl+C` or closes PowerShell. `revoke` remains available for emergency
 operator shutdown, but normal task completion does not require it.
 
-Deliver the returned join code privately to the Windows user. Do not paste it
+If the user reads messages on the same computer, create a command that already
+contains the code:
+
+```bash
+node operator.mjs create --ttl-minutes 60 --relay-url https://gateway.example.com/temporary-powershell
+```
+
+Send the returned `connectCommand` in a private message. The user pastes it into
+PowerShell and types no code. To create the desktop shortcut as well, add
+`-CreateShortcut` to the end. The shortcut does not store the code.
+
+The code is not encrypted, because a key in the same command would protect
+nothing. It works once and expires after 30 minutes at most. It stays in the
+chat and in the PowerShell history, where it is useless after connecting.
+Someone who gets the command first can connect their own computer in place of
+the user's. They get no access to the user's computer, but they would see your
+commands. Always check the computer name before sending the first one.
+
+Deliver a join code or command privately to the Windows user. Do not paste it
 into a group chat or ticket. Check whether the client connected:
 
 ```bash

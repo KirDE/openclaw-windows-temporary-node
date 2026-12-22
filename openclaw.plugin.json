@@ -2,7 +2,7 @@
   "id": "temporary-powershell-relay",
   "name": "Temporary PowerShell Relay",
   "description": "One-time PowerShell support sessions with bounded and explicitly trusted modes, without installing OpenClaw on Windows.",
-  "version": "0.4.0",
+  "version": "0.5.0",
   "activation": {
     "onStartup": true
   },

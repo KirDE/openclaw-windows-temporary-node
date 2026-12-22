@@ -7,7 +7,8 @@ param(
     [int]$Revision,
     [ValidateSet('en', 'de', 'ru')]
     [string]$Language,
-    [switch]$CreateShortcut
+    [switch]$CreateShortcut,
+    [string]$JoinCode
 )
 
 Set-StrictMode -Version Latest
@@ -580,7 +581,9 @@ if ($CreateShortcut) {
     catch { Write-Warning ($text.shortcutFailed -f $_.Exception.Message) }
 }
 
-$joinCode = Read-SupportCode
+# A code from the operator's ready-made command works once, like a typed one.
+# If it is rejected, the user can still type a new code below.
+if (-not $JoinCode) { $JoinCode = Read-SupportCode }
 
 $enrollment = $null
 try {

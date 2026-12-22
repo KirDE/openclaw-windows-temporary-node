@@ -1,7 +1,7 @@
 import { RelayStore } from "../server/state.mjs";
 import assert from "node:assert/strict";
 import { execFile as execFileCallback } from "node:child_process";
-import { mkdtemp, rm } from "node:fs/promises";
+import { mkdtemp, readdir, rm } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import path from "node:path";
 import { promisify } from "node:util";
@@ -47,6 +47,22 @@ test("operator creates a numeric code only when asked", async (t) => {
   assert.match((await create("--simple-code", "--ttl-minutes", "120")).joinCode, /^\d{3}-\d{3}-\d{3}$/u);
   assert.match((await create()).joinCode, /^.{8}-.{8}$/u);
   await assert.rejects(create("--simple-code", "123"), /takes no value/u);
+});
+
+test("operator returns a paste-ready command only for a safe Relay address", async (t) => {
+  const env = await fixture(t);
+  const create = async (...args) => JSON.parse((await execFile(process.execPath, [operatorPath, "create", ...args], { env })).stdout);
+  const url = "https://gateway.example.com:8443/temporary-powershell";
+  const { joinCode, connectCommand } = await create("--relay-url", `${url}/`);
+  assert.equal(connectCommand,
+    `& ([ScriptBlock]::Create((Invoke-RestMethod '${url}/client.ps1'))) -RelayUrl '${url}' -JoinCode '${joinCode}'`);
+  assert.equal(Object.hasOwn(await create(), "connectCommand"), false);
+  const bad = ["http://gateway.example.com/temporary-powershell", "https://gateway.example.com", `${url}'; calc; '`,
+    `${url}?x=1`, "https://user:pass@gateway.example.com/temporary-powershell"];
+  await Promise.all([...bad.map(value => ["--relay-url", value]), ["--relay-url"]]
+    .map(args => assert.rejects(create(...args), /must look like/u)));
+  await assert.rejects(create("--relay-url", url, "--simple-code"), /cannot be combined/u);
+  assert.equal((await readdir(path.join(env.OPENCLAW_POWERSHELL_RELAY_DIR, "sessions"))).length, 2);
 });
 
 test("operator rejects contradictory expiry options", async (t) => {

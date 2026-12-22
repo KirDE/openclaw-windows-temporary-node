@@ -21,6 +21,24 @@ export function parseJoinCode(input) {
   return { code: value, simple: false };
 }
 
+const RELAY_URL = /^https:\/\/[a-z0-9.-]+(?::[0-9]{1,5})?(?:\/[a-z0-9._~-]+)*\/temporary-powershell$/iu;
+
+// Both values are placed in single quotes on a command line that a person
+// pastes into PowerShell. Accept only addresses without quoting characters.
+export function parseRelayUrl(input) {
+  const url = typeof input === "string" ? input.replace(/\/$/u, "") : "";
+  if (url.length > 200 || !RELAY_URL.test(url)) {
+    throw new Error("--relay-url must look like https://gateway.example.com/temporary-powershell");
+  }
+  return url;
+}
+
+export function connectCommand(relayUrl, joinCode) {
+  const url = parseRelayUrl(relayUrl);
+  const { code } = parseJoinCode(joinCode);
+  return `& ([ScriptBlock]::Create((Invoke-RestMethod '${url}/client.ps1'))) -RelayUrl '${url}' -JoinCode '${code}'`;
+}
+
 async function withAttempts(root, action) {
   const { DatabaseSync } = await import("node:sqlite");
   // No await while the lock is held: another request may share this event loop.
