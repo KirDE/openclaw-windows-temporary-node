@@ -1,10 +1,11 @@
 # Temporary PowerShell Support
 
 Give a trusted operator a PowerShell session on a Windows computer without
-installing OpenClaw, Node.js, a service, or a startup entry on that computer.
+installing OpenClaw, Node.js, a service, or a Relay startup entry on that computer.
 The safe default is short-lived and approval-gated. An explicitly selected
 trusted mode stays active until the Windows user closes it and runs commands
-without per-command confirmation.
+without per-command confirmation for ordinary scripts. The dedicated Windows
+Update operation always asks for approval on the PC and ends the session.
 
 The Windows user runs one public PowerShell command, enters a single-use code,
 and keeps the console open. In the default mode every proposed command is
@@ -19,13 +20,15 @@ session can still be explicitly revoked by the operator.
 
 ## What is—and is not—installed on Windows
 
-Nothing is installed. The client uses Windows PowerShell 5.1 components already
+Ordinary support uses Windows PowerShell 5.1 components already
 present on Windows 10/11: `Invoke-RestMethod`, one in-memory foreground script,
 and temporary `Start-Job` child processes for bounded command execution.
 
-It does **not** install or download Node.js, OpenClaw, WinRM, OpenSSH, a Windows
-service, a scheduled task, a driver, or a persistent credential. The client
-keeps its session token only in process memory.
+The client keeps its session token only in process memory. Ordinary support
+creates no scheduled task. A separately approved Windows Update requires a
+reviewed local verifier and creates an expiring task. It checks one revision
+and can request further non-forced restarts only with explicit local permission.
+It never runs the Relay.
 
 Some process must still run on the target computer: an untouched computer
 cannot be controlled remotely. Here that process is the visible foreground
@@ -132,6 +135,188 @@ Windows console is still open:
 node operator.mjs revoke --session <session-id>
 ```
 
+## Auto Reconnect
+
+In bounded, approval-gated sessions the open console retries an unacknowledged
+script result before polling again. It keeps the result in memory and backs
+off up to 30 seconds between attempts. If the Gateway accepted it just before
+a Windows Update reservation, an identical retry still receives an ACK.
+There is no second execution or approval. This retry ends on expiry, revocation
+or console exit and never resumes across a restart.
+
+The open console also retries delivery of `reboot_required` until the
+Maintenance deadline, including in trusted sessions. It sends the same result
+without polling or running the update again. If the Gateway already saved it
+and closed the session, a private authentication tag lets it acknowledge only
+that exact duplicate while the restart report is pending. This neither restores
+access nor changes the deadline. The Gateway must receive the handoff before
+Windows restarts for the verifier to report completion.
+
+## One Windows Update from a temporary session
+
+Use the reviewed local copy of `Connect-TemporaryPowerShell.ps1` with
+`-RelayUrl` for this workflow. The client and Gateway must both support the
+operation. Check `client.windowsUpdate` in operator status. The visible console
+must already have administrator rights obtained through normal Windows policy.
+Administrator rights alone never authorize an update. Before the initial
+connection, follow the [local verifier prerequisites](INSTALL.md#local-verifier-prerequisites).
+
+Agree on **one** cached Windows Update software item. Use its Windows Update
+ID and revision, since a KB number alone cannot select a specific revision.
+The PC user can inspect the local catalog in PowerShell without an online scan.
+
+```powershell
+$searcher = (New-Object -ComObject Microsoft.Update.Session).CreateUpdateSearcher()
+$searcher.Online = $false
+$searcher.CanAutomaticallyUpgradeService = $false
+$searcher.ServerSelection = 2
+$searcher.Search("Type='Software' and IsInstalled=0 and IsHidden=0").Updates |
+    Where-Object { $_.IsDownloaded -and $_.EulaAccepted } |
+    Select-Object Title, @{Name='ID'; Expression={$_.Identity.UpdateID}}, @{Name='Revision'; Expression={$_.Identity.RevisionNumber}}
+```
+
+If the user will be unavailable later, select the exact item at initial
+connection. Replace the sample GUID and revision with the agreed values.
+
+```powershell
+.\Connect-TemporaryPowerShell.ps1 -RelayUrl 'https://gateway.example.com/temporary-powershell' -UpdateId '12345678-9abc-4def-8123-456789012345' -Revision 42
+```
+
+The user checks the locally resolved title, GUID, revision and destination,
+then chooses one of two exact answers at this first local prompt.
+
+- `INSTALL` approves only the installation.
+- `INSTALL AND ALLOW MULTIPLE RESTARTS` also permits as many non-forced
+  Windows restarts as this revision demonstrably needs during the original
+  24 hours. Save work before choosing this option.
+
+Any other answer, including the former single-restart phrase, ends this
+launch. The restart choice stays on the PC. The Gateway cannot supply it.
+The console announces the switch to Maintenance without a second prompt.
+If the initial selection is omitted, the PC prompts at request time, even
+in a trusted session. That later prompt offers installation only. Neither
+path authorizes another revision.
+
+With the command queue empty, request the agreed item and check its status
+locally on the Gateway.
+
+```bash
+node operator.mjs windows-update --session SESSION_ID --update-id UPDATE_GUID --revision REVISION
+node operator.mjs windows-update-status --session SESSION_ID
+```
+
+The request reserves the session immediately. The Gateway rejects scripts,
+URLs, additional updates and subsequent commands. A lost GET can be retried
+until the single-use start acknowledgment. Each GET offers the same ID,
+revision and proposal deadline. Only one start can succeed.
+
+Temporary access must still be active at start. Maintenance ends 24 hours
+after the original local consent. With startup approval, time spent waiting
+for the operator counts against those 24 hours. With a later `INSTALL`,
+the one-time preparation anchors the window to that answer. No boot,
+retry or status report moves the deadline. The default 30-minute session
+still expires after 30 minutes. If installation runs longer, only its
+specific foreground result can still be submitted. Polling, new starts
+and command access remain closed.
+
+Before starting installation the foreground client checks the cache,
+license, installer and pending restart state. It registers one restricted
+task and runs it immediately. That probe must find the same uninstalled
+revision offline and successfully post readiness to the Gateway. Only
+then can the client consume the single-use start acknowledgment and call
+Windows Update Agent. A failed prerequisite blocks installation.
+Revocation or expiry blocks a new start but cannot cancel work already
+handed to Windows.
+
+**First optional restart.** After a successful install that specifically requires
+a restart, the console waits for the Gateway to acknowledge `reboot_required`.
+With startup permission, it must find its own active, unlocked session and
+deliver a Windows warning to every signed-in desktop. The 30-second wait
+starts after Windows accepts all warnings. Ctrl+C in the console cancels
+the request during this interval. The console checks the same sessions
+after the wait and again after reconfirming the pending receipt, task
+definition, readiness and local verifier. A lock, disconnect, login change
+or failed warning defers the restart to Windows or the user. The verifier
+remains available until the deadline. The window must accommodate the
+warning and the task's one-minute boot delay. Allow additional time for
+Windows servicing, startup and network availability.
+
+The console requests a local restart once using
+[`shutdown.exe /r /t 0`](https://learn.microsoft.com/en-us/windows-server/administration/windows-commands/shutdown).
+The warning runs in PowerShell because a positive Windows shutdown timeout
+implicitly forces applications closed. Applications may block this request.
+The console never retries it. Windows handles all further servicing.
+
+| Operator status | Meaning |
+| --- | --- |
+| `pending` | Reserved, awaiting local checks and approval |
+| `maintenance` | Start authorized once, no final report received |
+| `denied` / `not_ready` | User declined or a prerequisite failed |
+| `failed` / `unverified` | Installer reported an error or the final state could not be confirmed |
+| `reboot_required` | Restart needed, installation remains unverified |
+| `verified` | Both installation results succeeded, a fresh local search found the exact installed revision and no restart was indicated |
+| `interrupted` | Session closed or revoked before a report arrived |
+
+**After a restart.** Submitting the installation outcome destroys the Relay
+session and its token hash. Only `reboot_required` keeps the task active.
+After each boot, Local Service checks the exact installed revision offline
+and checks both system and item restart flags. It needs no user login or
+new code. If Windows is still servicing the item, it can check again every
+five minutes until the deadline. The verifier cannot install anything.
+
+**Further restarts.** With explicit multiple-restart consent the task
+checks both the system flag and the exact item's
+[`RebootRequired`](https://learn.microsoft.com/en-us/windows/win32/api/wuapi/nf-wuapi-iupdate2-get_rebootrequired).
+It also requires a fresh successful installation entry for that GUID and
+revision since this boot in [Windows Update history](https://learn.microsoft.com/en-us/windows/win32/api/wuapi/nf-wuapi-iupdatesearcher-queryhistory).
+An unchanged flag, a different revision or a new boot alone cannot drive a
+loop. If Windows exposes no fresh evidence, verification waits for Windows
+or a user to restart. A pending item can never produce `verified`.
+
+With nobody signed in, the task can proceed without a login. Otherwise it
+checks the local and remote desktops. Before displaying warnings it posts
+`restart_notice` to check for revocation or a previously consumed boot.
+This observation cannot authorize a restart. Each active, unlocked session
+must accept a local [Windows notification](https://learn.microsoft.com/en-us/windows/win32/api/wtsapi32/nf-wtsapi32-wtssendmessagew)
+identifying the revision and the 30-second warning period. Acceptance means
+Windows accepted the message for display. It does not prove a person read
+it. The task requires no reply. A locked, disconnected or inaccessible
+session, a failed notification or a change of login defers the request.
+
+After waiting at least 30 seconds the task checks update progress and
+the session list again. It posts `restart_pending` and must receive an
+empty 204 while the original handoff is pending. The Gateway serializes
+this decision, final reports and revocation under the same per-update
+SQLite lock. A boot can permit a restart or confirm completion, never both.
+A duplicate request returns 409 even if the first ACK was lost. A subsequent
+boot can report completion or another required restart within the same
+deadline.
+
+The task rechecks the evidence, task registration, login sessions and
+remaining time before asking local Windows for a non-forced restart
+with [Win32ShutdownTracker](https://learn.microsoft.com/en-us/windows/win32/cimwin32prov/win32shutdowntracker-method-in-class-win32-operatingsystem)
+(flags 2, timeout 0, update identity in the event comment). Windows policy
+can block the request. No rights are added and no fallback forces it.
+
+The task only posts to `/v1/windows-update/report`. Its separate random
+proof covers readiness, pending observations and one final report for this
+operation. The Gateway checks the original boot time for readiness and a
+later boot after the handoff for progress or completion. It accepts no
+commands or output on this endpoint. The task never reads a response body.
+The proof cannot authenticate as the Relay client. The task removes itself
+on final acceptance or permanent rejection. Transient failures leave it
+eligible for another check within the window. Task Scheduler also has a
+fixed expiry and deletion policy. Operator revocation blocks further ACKs
+even after session deletion. It cannot recall a request already handed to
+Windows.
+
+The owner-only receipt expires at the same deadline. Lookup or the next
+Gateway startup or session creation prunes expired records. A missing report,
+including a restart before the Gateway receives the installation outcome,
+never implies success. Verification relies on the local Windows APIs and
+the trusted PC, without independent device attestation. Ordinary `exec`
+remains general-purpose PowerShell outside this workflow.
+
 ## Security properties
 
 - Join codes carry about 96 bits of randomness, are stored only as SHA-256
@@ -141,20 +326,21 @@ node operator.mjs revoke --session <session-id>
 - Operator command submission is not available over HTTP.
 - Every command requires visible target-user approval by default. Trusted mode
   disables this only when `--no-confirmation` was explicitly selected.
-- Commands have a 5–900 second timeout and run in separate PowerShell jobs.
+- Ordinary scripts have a 5–900 second timeout and run in separate PowerShell jobs.
 - Commands are limited to 256 KiB and returned output to 1 MiB.
 - HTTP request bodies are limited to 2 MiB and responses disable caching.
 - The client never disables TLS certificate validation.
 - No secrets, join codes, or bearer tokens belong in the repository.
 
-This is not a substitute for a managed endpoint agent. It intentionally omits
-screen control, background persistence, unattended execution, dedicated file
-transfer, and privilege escalation.
+The Relay provides no screen control, unattended command execution,
+dedicated file transfer or privilege escalation.
 
 ## Verification
 
 ```bash
 npm test
+pwsh -NoProfile -File test/windows-update.ps1
+pwsh -NoProfile -File test/verification.ps1
 ```
 
 GitHub Actions parses the client with Windows PowerShell 5.1, runs
@@ -171,7 +357,8 @@ openclaw plugins uninstall temporary-powershell-relay
 openclaw gateway restart
 ```
 
-The Windows side has no installed component to remove.
+Ordinary support leaves no Windows component. When retiring the update
+workflow, remove the locally supplied verifier after its last task ends.
 
 ## License
 

@@ -1,7 +1,7 @@
 # Universal OpenClaw Installation
 
 This procedure installs the temporary PowerShell relay on any compatible
-OpenClaw Gateway. The Windows computer installs nothing: its owner runs one
+OpenClaw Gateway. The Windows computer needs no installed support agent. Its owner runs one
 foreground PowerShell command. Sessions are approval-gated and bounded by
 default; an explicit trusted mode can run without confirmation until the user
 closes it.
@@ -68,6 +68,20 @@ Use the following as agent or workspace instructions:
 > Never claim screen control, background persistence, privilege escalation, or
 > file transfer.
 
+> For Windows Update, use the [single-update workflow](README.md#one-windows-update-from-a-temporary-session)
+> with the local client and verifier and the dedicated `windows-update` action.
+> Never queue an update as a script. The PC user can approve the exact
+> revision once at startup or when requested. Only the initial local answer
+> `INSTALL AND ALLOW MULTIPLE RESTARTS` permits non-forced restarts for
+> this revision. `INSTALL` alone never does. The first restart requires a
+> confirmed handoff. Each later request needs fresh item-specific evidence,
+> a warning to any signed-in users and a new status ACK. No login or
+> repeat consent is required. Maintenance expires 24 hours
+> after consent regardless of restart count. Temporary access keeps its
+> original limit and must be active at start. Check `windows-update-status`
+> before the deadline. Only `verified` confirms installation.
+> Treat `reboot_required` as pending.
+
 The agent needs `exec` permission for `node`, access to this checkout, and
 read/write access to the relay state directory. Do not expose that directory,
 session files, join codes, or command files through chat or HTTP.
@@ -95,6 +109,43 @@ Its join code still expires after 30 minutes if unused. Once enrolled, the
 session remains active until the Windows user presses `Ctrl+C` or closes the
 PowerShell window. Explicit operator revocation remains available for emergency
 shutdown.
+
+### Local verifier prerequisites
+
+These apply only to the [Windows Update workflow](README.md#one-windows-update-from-a-temporary-session).
+Before the first connection, make the reviewed `Verify-WindowsUpdate.ps1`
+from this same revision available at
+`%ProgramFiles%\TemporaryPowerShell\Verify-WindowsUpdate.ps1` on the PC.
+Keep its exact bytes and LF endings. The foreground client checks the pinned
+SHA-256 digest. The directory and file must be local, free of reparse points,
+owned and writable only by Administrators, SYSTEM or TrustedInstaller.
+Local Service needs read access. With multiple-restart consent the foreground
+client loads only the notification functions from this pinned file. This
+does not start the boot task or read its proof.
+Neither the client nor the verifier fetches executable code for maintenance.
+
+Use the reviewed local client in an interactive console with existing
+administrator rights. The normal Windows PowerShell execution policy must
+permit the verifier. Do not bypass policy or UAC. The client never elevates.
+Windows Update Agent must already have the exact item cached with its license
+accepted. The Gateway and PC clocks should be synchronized.
+
+The temporary task uses Local Service with limited run level, no password and
+one fixed file action. Its access list restricts configuration to administrators
+and SYSTEM. Its machine-protected data includes only the destination, update
+scope, local restart choice, identifiers, times and report proof. Protect the task ACL and exclude
+`X-Update-Proof` and authorization headers from logs. A proxy must forward
+that header unchanged and allow HTTPS POST from Local Service without redirects.
+A failed task probe prevents installation. No Relay token enters the task.
+
+Use matching client and verifier files. Wait for older tasks to finish or
+expire before replacing the verifier. Later automatic restarts depend on
+local WUA history, logon visibility and the existing Local Service rights
+for non-forced Windows restarts. With users signed in, both the foreground
+client and the task use fixed local WTS declarations via `Add-Type` to
+query session state and send warnings. This requires existing Query Information and Message
+permissions. If policy prevents this, the automatic restart is skipped. Leave
+restrictive policy in place. The task can still verify after a native restart.
 
 ## 4. Connect the Windows computer
 
@@ -167,4 +218,4 @@ openclaw plugins uninstall temporary-powershell-relay
 openclaw gateway restart
 ```
 
-There is no Windows component to uninstall.
+Ordinary support installs no Windows component. The optional local verifier may be removed after the last update task expires.

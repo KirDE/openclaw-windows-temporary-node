@@ -39,13 +39,19 @@ jobs:
             $errors | Format-List | Out-String | Write-Error
             exit 1
           }
+      - name: Exercise Windows Update with mock COM and HTTP objects
+        shell: powershell
+        run: |
+          .\test\windows-update.ps1
+          .\test\verification.ps1
       - name: Analyze with PSScriptAnalyzer
         shell: pwsh
         run: |
           Install-Module PSScriptAnalyzer -Scope CurrentUser -Force
-          $findings = Invoke-ScriptAnalyzer `
-            -Path .\Connect-TemporaryPowerShell.ps1 `
-            -Settings .\PSScriptAnalyzerSettings.psd1 `
-            -Severity Error,Warning
+          $findings = foreach ($script in 'Connect-TemporaryPowerShell.ps1','Verify-WindowsUpdate.ps1') {
+            Invoke-ScriptAnalyzer -Path $script `
+              -Settings .\PSScriptAnalyzerSettings.psd1 `
+              -Severity Error,Warning
+          }
           $findings | Format-Table | Out-String | Write-Host
           if ($findings) { exit 1 }

@@ -6,16 +6,19 @@ function usage() {
   console.error(`Usage:
   node operator.mjs create [--ttl-minutes 30 | --no-expiry] [--no-confirmation] [--timeout-seconds 120]
   node operator.mjs status --session <id>
+  node operator.mjs windows-update --session <id> --update-id <guid> --revision <number>
+  node operator.mjs windows-update-status --session <id>
   node operator.mjs exec --session <id> --command-file <path> [--timeout-seconds 120] [--wait-seconds 180]
   node operator.mjs revoke --session <id>`);
 }
 
 function parseArgs(argv) {
   const [action, ...rest] = argv;
-  const options = {};
+  const options = Object.create(null);
   for (let index = 0; index < rest.length;) {
     const key = rest[index];
     if (!key?.startsWith("--")) throw new Error("Invalid arguments");
+    if (Object.hasOwn(options, key.slice(2))) throw new Error("Duplicate option");
     const value = rest[index + 1];
     if (value === undefined || value.startsWith("--")) {
       options[key.slice(2)] = true;
@@ -63,8 +66,11 @@ try {
   } else if (action === "status") {
     if (!options.session) throw new Error("--session is required");
     const session = await store.readSession(options.session);
+    const update = session.update && await store.windowsUpdateStatus(session.id);
     console.log(JSON.stringify({
       sessionId: session.id,
+      mode: update?.status === "maintenance" ? "maintenance" : "temporary",
+      windowsUpdate: update,
       createdAt: new Date(session.createdAt).toISOString(),
       expiresAt: session.expiresAt === null ? null : new Date(session.expiresAt).toISOString(),
       requiresApproval: session.requiresApproval !== false,
@@ -73,6 +79,19 @@ try {
       closed: Boolean(session.closedAt),
       client: session.client,
     }));
+  } else if (action === "windows-update" || action === "windows-update-status") {
+    const request = action === "windows-update";
+    const keys = request ? ["session", "update-id", "revision"] : ["session"];
+    if (Object.keys(options).length !== keys.length || keys.some(key => typeof options[key] !== "string")) {
+      throw new Error("Invalid Windows Update arguments");
+    }
+    if (request) {
+      if (!/^[1-9][0-9]*$/u.test(options.revision)) throw new Error("Invalid revision");
+      const update = await store.enqueueWindowsUpdate(options.session, options["update-id"], Number(options.revision));
+      console.log(JSON.stringify({ ...update, status: "pending" }));
+    } else {
+      console.log(JSON.stringify(await store.windowsUpdateStatus(options.session)));
+    }
   } else if (action === "exec") {
     if (!options.session || !options["command-file"]) throw new Error("--session and --command-file are required");
     const script = await readFile(options["command-file"], "utf8");

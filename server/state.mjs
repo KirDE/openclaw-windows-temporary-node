@@ -2,9 +2,14 @@ import { createHash, randomBytes, timingSafeEqual } from "node:crypto";
 import { chmod, mkdir, readFile, readdir, rename, rm, stat, unlink, writeFile } from "node:fs/promises";
 import { homedir } from "node:os";
 import path from "node:path";
+import {
+  acceptProbe, acceptReport, approvedScope, markOnce, matchesHandoff, prepareVerifier, proposeUpdate, pruneReceipts,
+  readReceipt, recordUpdate, revokeVerifier, validateOutcome, validateStart,
+} from "./windows-update.mjs";
 
 const SESSION_ID_PATTERN = /^[a-f0-9]{24}$/u;
 const COMMAND_ID_PATTERN = /^[a-f0-9]{24}$/u;
+const COMMAND_TEMP_PATTERN = /^[a-f0-9]{24}\.json\.\d+\.[a-f0-9]{24}\.tmp$/u;
 const DEFAULT_JOIN_TTL_MS = 30 * 60_000;
 
 function now() {
@@ -31,11 +36,11 @@ function safeEqualHex(left, right) {
 }
 
 function assertId(value, pattern, label) {
-  if (!pattern.test(value)) throw new Error(`Invalid ${label}`);
+  if (typeof value !== "string" || !pattern.test(value)) throw new Error(`Invalid ${label}`);
 }
 
 async function atomicJson(file, value, mode = 0o600) {
-  await mkdir(path.dirname(file), { recursive: true, mode: 0o700 });
+  // Parents are created during session setup. Never recreate a revoked session.
   const temporary = `${file}.${process.pid}.${randomId()}.tmp`;
   await writeFile(temporary, `${JSON.stringify(value)}\n`, { mode, flag: "wx" });
   await rename(temporary, file);
@@ -66,14 +71,17 @@ export class RelayStore {
 
   async pruneExpired() {
     await this.init();
+    await pruneReceipts(this.root);
     const sessionsRoot = path.join(this.root, "sessions");
     for (const name of await readdir(sessionsRoot)) {
       if (!SESSION_ID_PATTERN.test(name)) continue;
       try {
         const session = await this.readSession(name);
-        const sessionExpired = session.expiresAt !== null && session.expiresAt <= now();
+        const deadline = session.maintenance ? session.update.expiresAt : session.expiresAt;
+        const sessionExpired = deadline !== null && deadline <= now();
         const abandonedJoinExpired = !session.enrolledAt && session.joinExpiresAt <= now();
-        if (sessionExpired || abandonedJoinExpired || session.revokedAt) await this.destroySession(session);
+        if (sessionExpired || abandonedJoinExpired || session.revokedAt ||
+            (session.update && await readReceipt(this.root, name))) await this.destroySession(session);
       } catch (error) {
         if (error?.code !== "ENOENT") throw error;
       }
@@ -86,16 +94,23 @@ export class RelayStore {
   }
 
   async readSession(sessionId) {
-    return readJson(path.join(this.sessionDir(sessionId), "session.json"));
+    const dir = this.sessionDir(sessionId);
+    const session = await readJson(path.join(dir, "session.json"));
+    if (session.update && (await readdir(dir)).includes("approved")) {
+      const verifier = await readJson(path.join(dir, "verifier.json"));
+      session.update.expiresAt = verifier.expiresAt ?? session.update.expiresAt;
+      session.maintenance = true;
+    }
+    return session;
   }
 
   async writeSession(session) {
     await atomicJson(path.join(this.sessionDir(session.id), "session.json"), session);
   }
 
-  assertActive(session) {
+  assertActive(session, deadline = session.expiresAt) {
     if (session.revokedAt) throw new Error("Session revoked");
-    if (session.expiresAt !== null && session.expiresAt <= now()) throw new Error("Session expired");
+    if (deadline !== null && deadline <= now()) throw new Error("Session expired");
   }
 
   async createSession({
@@ -173,6 +188,8 @@ export class RelayStore {
         userName: String(client.userName ?? "").slice(0, 128),
         isAdmin: client.isAdmin === true,
         psVersion: String(client.psVersion ?? "").slice(0, 64),
+        windowsUpdate: client.windowsUpdate === true,
+        updateConsent: approvedScope(client.updateConsent),
       };
       await this.writeSession(session);
       return { session, clientToken };
@@ -184,39 +201,156 @@ export class RelayStore {
   async authenticate(sessionId, token) {
     const session = await this.readSession(sessionId);
     this.assertActive(session);
+    return this.#checkToken(session, token);
+  }
+
+  async #checkToken(session, token) {
     if (!session.clientTokenHash || !safeEqualHex(session.clientTokenHash, hash(String(token ?? "")))) {
       throw new Error("Unauthorized session token");
     }
+    if (session.update && await readReceipt(this.root, session.id)) throw new Error("Session revoked");
     return session;
   }
 
-  async enqueueCommand(sessionId, script, timeoutSeconds) {
+  // Keep the lock file stable for the lifetime of the session. SQLite's
+  // exclusive transaction holds an OS lock, released even on process death.
+  // Never unlink the file to unlock it: another writer could hold it already.
+  async withQueue(sessionId, enqueue) {
+    const dir = this.sessionDir(sessionId);
+    const { DatabaseSync } = await import("node:sqlite");
+    const lock = new DatabaseSync(path.join(dir, "enqueue.lock"));
+    try {
+      try {
+        lock.exec("BEGIN EXCLUSIVE");
+      } catch (error) {
+        if (error.errcode === 5) throw new Error("Queue busy", { cause: error }); // SQLITE_BUSY
+        throw error;
+      }
+      const session = await this.readSession(sessionId);
+      this.assertActive(session);
+      if (!session.enrolledAt) throw new Error("Client is not connected");
+      if (session.update) throw new Error("Session reserved for Windows Update");
+      return await enqueue(session, path.join(dir, "commands"));
+    } finally {
+      lock.close();
+    }
+  }
+
+  async enqueueWindowsUpdate(sessionId, updateId, revision) {
+    return this.withQueue(sessionId, async (session, directory) => {
+      // Under the exclusive lock, atomicJson staging files can only be
+      // abandoned writes. All other entries still block update admission.
+      if ((await readdir(directory)).some(name => !COMMAND_TEMP_PATTERN.test(name))) {
+        throw new Error("Windows Update requires an empty queue");
+      }
+      session.update = proposeUpdate(session, updateId, revision);
+      session.expiresAt = Math.min(session.expiresAt ?? Infinity, session.update.expiresAt);
+      await this.writeSession(session);
+      return session.update;
+    });
+  }
+
+  async prepareWindowsUpdate(sessionId, token, body) {
+    const session = await this.authenticate(sessionId, token);
+    return prepareVerifier(this.sessionDir(sessionId), session, body);
+  }
+
+  async reportWindowsUpdate(proof, body) {
+    const dir = this.sessionDir(body?.sessionId);
+    if (body.status === "ready") {
+      const session = await this.readSession(body.sessionId);
+      this.assertActive(session);
+      return acceptProbe(dir, session.update, proof, body);
+    }
+    return acceptReport(this.root, proof, body);
+  }
+
+  async startWindowsUpdate(sessionId, token, body) {
+    const session = await this.authenticate(sessionId, token);
+    validateStart(session.update, body);
+    const dir = this.sessionDir(sessionId);
+    await stat(path.join(dir, "delivered"));
+    if (!(await readdir(dir)).includes("ready")) throw new Error("Missing verifier readiness");
+    if (!await markOnce(dir, "approved")) throw new Error("Approval already used");
+    const approved = await this.authenticate(sessionId, token);
+    return { commandId: approved.update.id, expiresAt: approved.update.expiresAt };
+  }
+
+  async windowsUpdateStatus(sessionId) {
+    assertId(sessionId, SESSION_ID_PATTERN, "session ID");
+    const receipt = await readReceipt(this.root, sessionId);
+    if (receipt) return receipt;
     const session = await this.readSession(sessionId);
-    this.assertActive(session);
-    if (!session.enrolledAt) throw new Error("Client is not connected");
+    this.assertActive(session, session.maintenance ? session.update.expiresAt : session.expiresAt);
+    if (!session.update) throw new Error("No Windows Update requested");
+    return { ...session.update, status: session.maintenance ? "maintenance" : "pending" };
+  }
+
+  async enqueueCommand(sessionId, script, timeoutSeconds) {
     if (typeof script !== "string" || !script.trim() || Buffer.byteLength(script, "utf8") > 256 * 1024) {
       throw new Error("Command must contain 1 to 262144 UTF-8 bytes");
     }
-    const effectiveTimeout = timeoutSeconds ?? session.commandTimeoutSeconds;
-    if (!Number.isInteger(effectiveTimeout) || effectiveTimeout < 5 || effectiveTimeout > 900) {
-      throw new Error("Command timeout must be between 5 and 900 seconds");
-    }
-    const command = { id: randomId(), createdAt: now(), timeoutSeconds: effectiveTimeout, script };
-    await atomicJson(path.join(this.sessionDir(sessionId), "commands", `${command.id}.json`), command);
-    return command;
+    return this.withQueue(sessionId, async (session, directory) => {
+      const effectiveTimeout = timeoutSeconds ?? session.commandTimeoutSeconds;
+      if (!Number.isInteger(effectiveTimeout) || effectiveTimeout < 5 || effectiveTimeout > 900) {
+        throw new Error("Command timeout must be between 5 and 900 seconds");
+      }
+      const command = { id: randomId(), createdAt: now(), timeoutSeconds: effectiveTimeout, script };
+      await atomicJson(path.join(directory, `${command.id}.json`), command);
+      return command;
+    });
   }
 
   async nextCommand(sessionId, token) {
-    await this.authenticate(sessionId, token);
+    const session = await this.authenticate(sessionId, token);
+    if (session.update) {
+      // Offering the proposal does not mean the GET response arrived. Only
+      // /start consumes the single-use approval after the verifier probe.
+      const dir = this.sessionDir(sessionId);
+      await markOnce(dir, "delivered");
+      return (await readdir(dir)).includes("approved") ? null : session.update;
+    }
     const directory = path.join(this.sessionDir(sessionId), "commands");
-    const { readdir } = await import("node:fs/promises");
     const names = (await readdir(directory)).filter((name) => COMMAND_ID_PATTERN.test(name.replace(/\.json$/u, ""))).sort();
     if (!names.length) return null;
     return readJson(path.join(directory, names[0]));
   }
 
   async saveResult(sessionId, token, result) {
-    await this.authenticate(sessionId, token);
+    assertId(sessionId, SESSION_ID_PATTERN, "session ID");
+    try {
+      await this.saveActiveResult(sessionId, token, result);
+    } catch (error) {
+      // The first POST may have closed the session before its ACK arrived.
+      // Only acknowledge the exact pending handoff. Never reopen the session.
+      if (!await matchesHandoff(this.root, sessionId, token, result)) throw error;
+    }
+  }
+
+  async saveActiveResult(sessionId, token, result) {
+    const session = await this.readSession(sessionId);
+    // Only the foreground outcome of an already started installation can
+    // cross the access deadline. No other endpoint uses this exception.
+    const outcome = session.maintenance && result?.commandId === session.update.id;
+    this.assertActive(session, outcome ? session.update.expiresAt : session.expiresAt);
+    await this.#checkToken(session, token);
+    if (session.update) {
+      // The script left the queue before its ACK reached the foreground client.
+      // A retry can only acknowledge that exact stored result, never consume the update.
+      if (result?.commandId !== session.update.id) {
+        const saved = await this.readResult(sessionId, result?.commandId);
+        if (saved && result.status === saved.status && (result.output ?? "") === saved.output &&
+            Object.keys(result).every(key => ["commandId", "status", "output"].includes(key))) return;
+        throw new Error("Invalid previous command result");
+      }
+      const names = await readdir(this.sessionDir(sessionId));
+      if (!names.includes("delivered")) throw new Error("Invalid Windows Update delivery");
+      validateOutcome(session.update, result, session.maintenance);
+      // A transient write error must leave the original handoff retryable.
+      if (!await recordUpdate(this.root, session, result.status, token)) throw new Error("Invalid or expired result");
+      await this.removeSessionFiles(session);
+      return;
+    }
     const commandId = String(result?.commandId ?? "");
     assertId(commandId, COMMAND_ID_PATTERN, "command ID");
     const status = String(result?.status ?? "");
@@ -259,13 +393,30 @@ export class RelayStore {
   }
 
   async revoke(sessionId) {
-    const session = await this.readSession(sessionId);
+    let session;
+    try { session = await this.readSession(sessionId); }
+    catch (error) {
+      if (error.code !== "ENOENT" || !await revokeVerifier(this.root, sessionId)) throw error;
+      return { id: sessionId, revokedAt: now() };
+    }
     session.revokedAt = session.revokedAt ?? now();
-    await this.destroySession(session);
+    const recorded = await this.destroySession(session);
+    // A concurrent reboot handoff can win the initial receipt race while
+    // revoke still holds a reference to the original session.
+    if (session.update && !recorded) await revokeVerifier(this.root, sessionId);
     return session;
   }
 
   async destroySession(session) {
+    try {
+      if (session.update) return await recordUpdate(this.root, session, "interrupted");
+    } finally {
+      // Receipt storage failure must never prevent revocation.
+      await this.removeSessionFiles(session);
+    }
+  }
+
+  async removeSessionFiles(session) {
     const lookupPath = path.join(this.root, "join", `${session.joinCodeHash}.json`);
     await unlink(lookupPath).catch(() => {});
     await rm(this.sessionDir(session.id), { recursive: true, force: true });
