@@ -1,7 +1,7 @@
 import assert from "node:assert/strict";
 import { spawn } from "node:child_process";
 import { once } from "node:events";
-import { mkdtemp, rm } from "node:fs/promises";
+import { mkdtemp, readdir, rm } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import path from "node:path";
 import test from "node:test";
@@ -100,7 +100,8 @@ test("Windows Update requires a capable client, exact identity and exclusive adm
   await assert.rejects(store.enqueueWindowsUpdate(id, updateId, 42), /empty queue/u);
   await store.saveResult(id, clientToken, { commandId: command.id, status: "ok" });
   const update = await store.enqueueWindowsUpdate(id, updateId, 42);
-  assert.equal(update.expiresAt, expiresAt);
+  assert.equal(update.expiresAt, update.createdAt + 86400000);
+  assert.equal((await store.readSession(id)).expiresAt, expiresAt);
   await assert.rejects(store.enqueueCommand(id, "Get-Date"), /reserved/u);
   await assert.rejects(store.enqueueWindowsUpdate(id, updateId, 43), /reserved/u);
   await store.nextCommand(id, clientToken);
@@ -240,7 +241,11 @@ test("post-reboot authority ends on revoke or expiry, including after relay dele
     await store.saveResult(id, clientToken, { commandId: update.id, status: "reboot_required" });
     now += 1000;
     if (action === "revoked") {
+      await store.reportWindowsUpdate(proof, { ...report, status: "restart_notice" });
       await store.revoke(id);
+      for (const status of ["restart_notice", "restart_pending"]) {
+        await assert.rejects(store.reportWindowsUpdate(proof, { ...report, status }), /Unauthorized/u);
+      }
       assert.equal((await store.windowsUpdateStatus(id)).status, "interrupted");
     } else if (action === "expired") {
       now = update.expiresAt;
@@ -251,5 +256,124 @@ test("post-reboot authority ends on revoke or expiry, including after relay dele
     await assert.rejects(store.reportWindowsUpdate(proof, { ...report, status: "verified" }), /Unauthorized/u);
     await assert.rejects(store.saveResult(id, clientToken, { commandId: update.id, status: "reboot_required" }),
       /Unauthorized|ENOENT/u);
+  }
+});
+
+test("only a started update outlives Temporary, for 24 hours from the original PC consent", async t => {
+  const store = await fixture(t);
+  let now = 1800000000000;
+  t.mock.method(Date, "now", () => now);
+  for (const mode of ["startup", "interactive", "neverStarted", "revoked"]) {
+    const { session: { id, expiresAt }, joinCode } = await store.createSession({ ttlMs: 60000 });
+    const consent = { updateId, revision: 42, until: now + 86400000 };
+    const late = mode === "interactive";
+    const { clientToken } = await store.enroll(joinCode, {
+      windowsUpdate: true, updateConsent: late ? undefined : consent,
+    });
+    now += 10000;
+    const update = await store.enqueueWindowsUpdate(id, updateId, 42);
+    assert.equal((await store.readSession(id)).expiresAt, expiresAt);
+    await store.nextCommand(id, clientToken);
+    const start = { commandId: update.id, updateId, revision: 42 };
+    const prepare = { ...start, bootAt: now - 100000 };
+    now += 10000;
+    const until = late ? now + 86400000 : consent.until;
+    await assert.rejects(store.prepareWindowsUpdate(id, clientToken, {
+      ...prepare, consentedAt: late ? now + 1 : now,
+    }), /Invalid/u);
+    const verifier = await store.prepareWindowsUpdate(id, clientToken, late ? { ...prepare, consentedAt: now } : prepare);
+    assert.equal(verifier.expiresAt, until);
+    await store.reportWindowsUpdate(verifier.proof, { ...prepare, sessionId: id, status: "ready" });
+    if (mode !== "neverStarted") {
+      assert.equal((await store.startWindowsUpdate(id, clientToken, start)).expiresAt, until);
+    }
+    now = expiresAt;
+    await store.pruneExpired();
+    const outcome = { commandId: update.id, status: "reboot_required" };
+    await assert.rejects(store.authenticate(id, clientToken), /expired|ENOENT/u);
+    await assert.rejects(store.nextCommand(id, clientToken), /expired|ENOENT/u);
+    await assert.rejects(store.startWindowsUpdate(id, clientToken, start), /expired|ENOENT/u);
+    await assert.rejects(store.enqueueCommand(id, "Get-Date"), /expired|unable to open/iu);
+    if (mode === "neverStarted" || mode === "revoked") {
+      if (mode === "revoked") await store.revoke(id);
+      await assert.rejects(store.saveResult(id, clientToken, outcome));
+      assert.equal((await store.windowsUpdateStatus(id)).status, "interrupted");
+      continue;
+    }
+    assert.equal((await store.windowsUpdateStatus(id)).status, "maintenance");
+    await assert.rejects(store.saveResult(id, verifier.proof, outcome), /Unauthorized/u);
+    await assert.rejects(store.saveResult(id, clientToken, { ...outcome, output: "extra" }), /Invalid/u);
+    await assert.rejects(store.saveResult(id, clientToken, { ...outcome, commandId: "a".repeat(24) }), /expired/u);
+    await store.saveResult(id, clientToken, outcome);
+    await store.saveResult(id, clientToken, outcome);
+    await assert.rejects(store.readSession(id), /ENOENT/u);
+    const progress = { ...start, sessionId: id, status: "restart_pending" };
+    for (let i = 0; i < 10; i++) {
+      const report = { ...progress, bootAt: now + 60000 };
+      now += 120000;
+      const results = await Promise.allSettled([store, new RelayStore(store.root)].map(
+        worker => worker.reportWindowsUpdate(verifier.proof, report)));
+      assert.equal(results.filter(r => r.status === "fulfilled").length, 1);
+      await assert.rejects(store.reportWindowsUpdate(verifier.proof, report), /already observed/u);
+      const receipt = await store.windowsUpdateStatus(id);
+      assert.equal(receipt.status, "reboot_required");
+      assert.equal(receipt.expiresAt, until);
+    }
+    const lastBoot = now + 60000;
+    now = until - 1;
+    if (late) {
+      await store.revoke(id);
+      await assert.rejects(store.reportWindowsUpdate(verifier.proof, { ...progress, bootAt: lastBoot }), /Unauthorized/u);
+    } else {
+      await store.reportWindowsUpdate(verifier.proof, { ...progress, bootAt: lastBoot, status: "verified" });
+      assert.equal((await store.windowsUpdateStatus(id)).status, "verified");
+    }
+    now = until;
+    await store.pruneExpired();
+    assert.ok(!(await readdir(path.join(store.root, "updates"))).some(name => name.startsWith(id)));
+    await assert.rejects(store.windowsUpdateStatus(id), /ENOENT/u);
+    await assert.rejects(store.reportWindowsUpdate(verifier.proof, { ...progress, bootAt: lastBoot }), /Unauthorized/u);
+  }
+});
+
+test("one boot cannot acknowledge both completion and another restart across independent stores", async t => {
+  const store = await fixture(t);
+  const peer = new RelayStore(store.root);
+  let now = 1800000000000;
+  t.mock.method(Date, "now", () => now);
+  for (const first of ["verified", "restart_pending"]) {
+    for (let i = 0; i < 30; i++) {
+      const { session: { id }, joinCode } = await store.createSession();
+      const { clientToken } = await store.enroll(joinCode, { windowsUpdate: true });
+      const update = await store.enqueueWindowsUpdate(id, updateId, 42);
+      await store.nextCommand(id, clientToken);
+      const start = { commandId: update.id, updateId, revision: 42 };
+      const prepare = { ...start, bootAt: now - 10000 };
+      const { proof } = await store.prepareWindowsUpdate(id, clientToken, prepare);
+      await store.reportWindowsUpdate(proof, { ...prepare, sessionId: id, status: "ready" });
+      await store.startWindowsUpdate(id, clientToken, start);
+      await store.saveResult(id, clientToken, { commandId: update.id, status: "reboot_required" });
+      const report = { ...start, sessionId: id, bootAt: now + 1000 };
+      now += 2000;
+      const second = first === "verified" ? "restart_pending" : "verified";
+      const results = await Promise.allSettled([
+        store.reportWindowsUpdate(proof, { ...report, status: first }),
+        peer.reportWindowsUpdate(proof, { ...report, status: second }),
+      ]);
+      assert.equal(results.filter(r => r.status === "fulfilled").length, 1, first);
+      const winner = results[0].status === "fulfilled" ? first : second;
+      for (const status of [first, second]) {
+        await assert.rejects(peer.reportWindowsUpdate(proof, { ...report, status }), /Unauthorized|already observed/u);
+      }
+      if (winner === "restart_pending") {
+        assert.equal((await store.windowsUpdateStatus(id)).status, "reboot_required");
+        report.bootAt = now + 1000;
+        now += 2000;
+        await peer.reportWindowsUpdate(proof, { ...report, status: "verified" });
+      }
+      assert.equal((await store.windowsUpdateStatus(id)).status, "verified");
+      now = update.expiresAt;
+      await store.pruneExpired();
+    }
   }
 });

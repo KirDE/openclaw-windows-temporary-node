@@ -26,8 +26,9 @@ and temporary `Start-Job` child processes for bounded command execution.
 
 The client keeps its session token only in process memory. Ordinary support
 creates no scheduled task. A separately approved Windows Update requires a
-reviewed local verifier and creates an expiring status-only task. That task
-never runs the Relay.
+reviewed local verifier and creates an expiring task. It checks one revision
+and can request further non-forced restarts only with explicit local permission.
+It never runs the Relay.
 
 Some process must still run on the target computer: an untouched computer
 cannot be controlled remotely. Here that process is the visible foreground
@@ -185,12 +186,13 @@ The user checks the locally resolved title, GUID, revision and destination,
 then chooses one of two exact answers at this first local prompt.
 
 - `INSTALL` approves only the installation.
-- `INSTALL AND RESTART` also permits one non-forced Windows restart if this
-  item requires it. Save work before choosing this option.
+- `INSTALL AND ALLOW MULTIPLE RESTARTS` also permits as many non-forced
+  Windows restarts as this revision demonstrably needs during the original
+  24 hours. Save work before choosing this option.
 
-Any other answer ends this launch. The restart choice stays in the foreground
-process. The Gateway and the verifier cannot request a restart. For that same
-update, the switch to Maintenance displays a notice without a second prompt.
+Any other answer, including the former single-restart phrase, ends this
+launch. The restart choice stays on the PC. The Gateway cannot supply it.
+The console announces the switch to Maintenance without a second prompt.
 If the initial selection is omitted, the PC prompts at request time, even
 in a trusted session. That later prompt offers installation only. Neither
 path authorizes another revision.
@@ -206,10 +208,16 @@ node operator.mjs windows-update-status --session SESSION_ID
 The request reserves the session immediately. The Gateway rejects scripts,
 URLs, additional updates and subsequent commands. A lost GET can be retried
 until the single-use start acknowledgment. Each GET offers the same ID,
-revision and deadline. Only one start can succeed. The deadline is the
-earliest of the session expiry, 24 hours after the request and 24 hours after
-any initial approval. The default 30-minute session therefore provides at
-most 30 minutes including the restart. Allow enough time when creating it.
+revision and proposal deadline. Only one start can succeed.
+
+Temporary access must still be active at start. Maintenance ends 24 hours
+after the original local consent. With startup approval, time spent waiting
+for the operator counts against those 24 hours. With a later `INSTALL`,
+the one-time preparation anchors the window to that answer. No boot,
+retry or status report moves the deadline. The default 30-minute session
+still expires after 30 minutes. If installation runs longer, only its
+specific foreground result can still be submitted. Polling, new starts
+and command access remain closed.
 
 Before starting installation the foreground client checks the cache,
 license, installer and pending restart state. It registers one restricted
@@ -220,7 +228,7 @@ Windows Update Agent. A failed prerequisite blocks installation.
 Revocation or expiry blocks a new start but cannot cancel work already
 handed to Windows.
 
-**Optional restart.** After a successful install that specifically requires
+**First optional restart.** After a successful install that specifically requires
 a restart, the console waits for the Gateway to acknowledge `reboot_required`.
 With startup permission, it displays a 30-second warning. Ctrl+C cancels the
 request during this interval. The console then reconfirms the pending receipt
@@ -233,7 +241,7 @@ The console requests a local restart once using
 [`shutdown.exe /r /t 0`](https://learn.microsoft.com/en-us/windows-server/administration/windows-commands/shutdown).
 The warning runs in PowerShell because a positive Windows shutdown timeout
 implicitly forces applications closed. Applications may block this request.
-The console never retries it. Windows handles any further servicing.
+The console never retries it. Windows handles all further servicing.
 
 | Operator status | Meaning |
 | --- | --- |
@@ -252,15 +260,51 @@ and checks both system and item restart flags. It needs no user login or
 new code. If Windows is still servicing the item, it can check again every
 five minutes until the deadline. The verifier cannot install anything.
 
-The verifier only posts to `/v1/windows-update/report`. It uses a separate
-random proof limited to the probe and one final report for this operation.
-The Gateway checks the original boot time for readiness and a later boot
-after the restart request for completion. It accepts no commands or output
-on this endpoint and returns an empty success response. The proof cannot
-authenticate as the Relay client. The local task removes itself on acceptance
-or permanent rejection. Transient failures leave it eligible for another
-attempt within the window. Task Scheduler also has a fixed expiry and deletion
-policy. The operator can revoke a pending report even after session deletion.
+**Further restarts.** With explicit multiple-restart consent the task
+checks both the system flag and the exact item's
+[`RebootRequired`](https://learn.microsoft.com/en-us/windows/win32/api/wuapi/nf-wuapi-iupdate2-get_rebootrequired).
+It also requires a fresh successful installation entry for that GUID and
+revision since this boot in [Windows Update history](https://learn.microsoft.com/en-us/windows/win32/api/wuapi/nf-wuapi-iupdatesearcher-queryhistory).
+An unchanged flag, a different revision or a new boot alone cannot drive a
+loop. If Windows exposes no fresh evidence, verification waits for Windows
+or a user to restart. A pending item can never produce `verified`.
+
+With nobody signed in, the task can proceed without a login. Otherwise it
+checks the local and remote desktops. Before displaying warnings it posts
+`restart_notice` to check for revocation or a previously consumed boot.
+This observation cannot authorize a restart. Each active, unlocked session
+must accept a local [Windows notification](https://learn.microsoft.com/en-us/windows/win32/api/wtsapi32/nf-wtsapi32-wtssendmessagew)
+identifying the revision and the 30-second warning period. Acceptance means
+Windows accepted the message for display. It does not prove a person read
+it. The task requires no reply. A locked, disconnected or inaccessible
+session, a failed notification or a change of login defers the request.
+
+After waiting at least 30 seconds the task checks update progress and
+the session list again. It posts `restart_pending` and must receive an
+empty 204 while the original handoff is pending. The Gateway serializes
+this decision, final reports and revocation under the same per-update
+SQLite lock. A boot can permit a restart or confirm completion, never both.
+A duplicate request returns 409 even if the first ACK was lost. A subsequent
+boot can report completion or another required restart within the same
+deadline.
+
+The task rechecks the evidence, task registration, login sessions and
+remaining time before asking local Windows for a non-forced restart
+with [Win32ShutdownTracker](https://learn.microsoft.com/en-us/windows/win32/cimwin32prov/win32shutdowntracker-method-in-class-win32-operatingsystem)
+(flags 2, timeout 0, update identity in the event comment). Windows policy
+can block the request. No rights are added and no fallback forces it.
+
+The task only posts to `/v1/windows-update/report`. Its separate random
+proof covers readiness, pending observations and one final report for this
+operation. The Gateway checks the original boot time for readiness and a
+later boot after the handoff for progress or completion. It accepts no
+commands or output on this endpoint. The task never reads a response body.
+The proof cannot authenticate as the Relay client. The task removes itself
+on final acceptance or permanent rejection. Transient failures leave it
+eligible for another check within the window. Task Scheduler also has a
+fixed expiry and deletion policy. Operator revocation blocks further ACKs
+even after session deletion. It cannot recall a request already handed to
+Windows.
 
 The owner-only receipt expires at the same deadline. Lookup or the next
 Gateway startup or session creation prunes expired records. A missing report,

@@ -29,6 +29,7 @@ function Test-LocalConsole { return $case -ne 'redirected' }
 function Get-LocalVerifierPath { return 'mock' }
 function Read-Host {
     $script:prompts++
+    if ($case -eq 'oldConsent') { return 'INSTALL AND RESTART' }
     if ($case -in 'deny', 'declineStartup') { return 'YES' }
     return 'INSTALL'
 }
@@ -122,7 +123,7 @@ function Test-Scenario {
     if ($case -eq 'remoteRestart') { $command | Add-Member NoteProperty allowRestart $true }
     if ($case -eq 'invalid') { $command.updateId = "bad' or IsInstalled=0" }
     $consent = $null
-    if ($case -eq 'declineStartup') {
+    if ($case -in 'declineStartup', 'oldConsent') {
         try {
             $null = Confirm-UpdateScope $command.updateId 42 $true 'https://test.invalid' 6>$null
             throw 'Unexpected approval'
@@ -134,6 +135,9 @@ function Test-Scenario {
     }
     if ($case -in 'startup', 'differentRevision', 'differentId', 'shortConsent') {
         $consent = Confirm-UpdateScope $command.updateId 42 $true 'https://test.invalid' 6>$null
+        $command.expiresAt = $consent.until
+        $command.createdAt = [DateTimeOffset]::UtcNow.ToUnixTimeMilliseconds()
+        if ($command.expiresAt -lt $now + 86400000 -or $consent.allowMultipleRestarts) { throw 'Incorrect installation scope' }
         if ($case -eq 'differentRevision') { $consent.revision++ }
         if ($case -eq 'differentId') { $consent.updateId = '12345678-9abc-4def-8123-456789012346' }
         if ($case -eq 'shortConsent') { $consent.until = $now }
@@ -154,6 +158,7 @@ foreach ($testCase in 'standard', 'redirected', 'expired', 'oversize', 'extra', 
 }
 Test-Scenario deny denied 1
 Test-Scenario declineStartup denied 1
+Test-Scenario oldConsent denied 1
 Test-Scenario startup verified 1 1 1
 Test-Scenario differentRevision denied 1
 Test-Scenario differentId denied 1
@@ -272,10 +277,12 @@ function Test-ForegroundRestart {
         $script:prompts++
         if ($script:prompts -ne 1) { throw 'Unexpected prompt' }
         if ($Scenario -in 'installOnly', 'lateConsent') { return 'INSTALL' }
-        return 'INSTALL AND RESTART'
+        return 'INSTALL AND ALLOW MULTIPLE RESTARTS'
     }
     function Register-UpdateVerifier {
-        param($Command, $Base, $SessionId, $Headers)
+        param($Command, $Base, $SessionId, $Headers, $AllowMultipleRestarts, $ConsentedAt)
+        if ($AllowMultipleRestarts -ne ($Scenario -notin 'installOnly', 'lateConsent') -or
+            ($Scenario -eq 'lateConsent' -and $Command.expiresAt -ne $ConsentedAt + 86400000)) { throw 'Wrong task scope' }
         $events.Add('probe')
         $folder = [pscustomobject]@{}
         $folder | Add-Member ScriptMethod DeleteTask { $script:deleted++ }
@@ -331,8 +338,10 @@ function Test-ForegroundRestart {
     if ($Scenario -eq 'lateConsent') { $updateConsent = $null }
     else {
         . $startup 6>$null
-        if ($clientInfo.updateConsent.Count -ne 3 -or $clientInfo.updateConsent.ContainsKey('allowRestart')) {
-            throw 'Restart consent left the foreground client'
+        $proposal.expiresAt = $updateConsent.until
+        $proposal.createdAt = [DateTimeOffset]::UtcNow.ToUnixTimeMilliseconds()
+        if ($clientInfo.updateConsent.Count -ne 3 -or $clientInfo.updateConsent.ContainsKey('allowMultipleRestarts')) {
+            throw 'Restart consent sent to the Gateway'
         }
     }
     try { & $loop 6>$null 3>$null }
@@ -361,4 +370,4 @@ Test-ForegroundRestart badReceipt 'get probe start post warning post'
 Test-ForegroundRestart expired 'get probe start post warning'
 Test-ForegroundRestart disabled 'get probe start post warning post check'
 Test-ForegroundRestart changedTask 'get probe start post warning post check'
-Write-Output 'Foreground-only restart consent, delivery, readiness and cancellation passed.'
+Write-Output 'Local restart consent, delivery, readiness and cancellation passed.'

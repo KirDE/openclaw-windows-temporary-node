@@ -44,6 +44,7 @@ function bearer(req) {
 
 function publicError(error) {
   const message = String(error?.message ?? "Request failed");
+  if (message === "Boot already observed") return { status: 409, message };
   if (/Unauthorized|token|ENOENT|no such file/iu.test(message)) return { status: 401, message: "Unauthorized" };
   if (/invalid|expired|revoked|already used|not connected|missing/iu.test(message)) return { status: 400, message };
   return { status: 500, message: "Request failed" };

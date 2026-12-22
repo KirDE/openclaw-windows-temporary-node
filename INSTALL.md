@@ -72,11 +72,15 @@ Use the following as agent or workspace instructions:
 > with the local client and verifier and the dedicated `windows-update` action.
 > Never queue an update as a script. The PC user can approve the exact
 > revision once at startup or when requested. Only the initial local answer
-> `INSTALL AND RESTART` allows the console to request one non-forced restart
-> after the Gateway accepts the pending status. `INSTALL` alone never does.
-> This operation ends support automatically. Read `windows-update-status`
-> before the deadline. Only
-> `verified` confirms installation. Treat `reboot_required` as pending.
+> `INSTALL AND ALLOW MULTIPLE RESTARTS` permits non-forced restarts for
+> this revision. `INSTALL` alone never does. The first restart requires a
+> confirmed handoff. Each later request needs fresh item-specific evidence,
+> a warning to any signed-in users and a new status ACK. No login or
+> repeat consent is required. Maintenance expires 24 hours
+> after consent regardless of restart count. Temporary access keeps its
+> original limit and must be active at start. Check `windows-update-status`
+> before the deadline. Only `verified` confirms installation.
+> Treat `reboot_required` as pending.
 
 The agent needs `exec` permission for `node`, access to this checkout, and
 read/write access to the relay state directory. Do not expose that directory,
@@ -127,10 +131,19 @@ accepted. The Gateway and PC clocks should be synchronized.
 The temporary task uses Local Service with limited run level, no password and
 one fixed file action. Its access list restricts configuration to administrators
 and SYSTEM. Its machine-protected data includes only the destination, update
-scope, identifiers, times and report proof. Protect the task ACL and exclude
+scope, local restart choice, identifiers, times and report proof. Protect the task ACL and exclude
 `X-Update-Proof` and authorization headers from logs. A proxy must forward
 that header unchanged and allow HTTPS POST from Local Service without redirects.
 A failed task probe prevents installation. No Relay token enters the task.
+
+Use matching client and verifier files. Wait for older tasks to finish or
+expire before replacing the verifier. Later automatic restarts depend on
+local WUA history, logon visibility and the existing Local Service rights
+for non-forced Windows restarts. With users signed in, the pinned verifier
+uses fixed local WTS declarations via `Add-Type` to query session state and
+send warnings. This requires existing Query Information and Message
+permissions. If policy prevents this, the task skips the restart. Leave
+restrictive policy in place. The task can still verify after a native restart.
 
 ## 4. Connect the Windows computer
 

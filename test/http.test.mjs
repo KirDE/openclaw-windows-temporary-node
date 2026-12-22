@@ -205,7 +205,7 @@ test("Windows Update uses one authenticated handoff and returns a receipt after 
   const receipt = await new RelayStore(store.root).windowsUpdateStatus(id);
   assert.deepEqual(receipt, { ...command, status: "reboot_required", completedAt: receipt.completedAt });
   assert.ok(receipt.completedAt >= command.createdAt);
-  t.mock.method(Date, "now", () => receipt.completedAt + 120000);
+  const clock = t.mock.method(Date, "now", () => receipt.completedAt + 120000);
   await send("results", outcome, 401, "wrong");
   await send("results", outcome, 401, proof);
   await send("results", { ...outcome, commandId: "0".repeat(24) }, 401);
@@ -224,7 +224,26 @@ test("Windows Update uses one authenticated handoff and returns a receipt after 
   assert.equal(await report({ ...final, bootAt: probe.bootAt }), 400);
   assert.equal(await report({ ...final, bootAt: Date.now() + 1 }), 400);
   assert.equal(await report({ ...final, output: "injected" }), 400);
+  const progress = { ...final, status: "restart_pending", bootAt: final.bootAt - 30000 };
+  assert.equal(await report(progress, clientToken), 401);
+  assert.equal(await report({ ...progress, revision: 43 }), 400);
+  assert.equal(await report({ ...progress, allowMultipleRestarts: true }), 400);
+  const notice = { ...progress, status: "restart_notice" };
+  assert.equal(await report(notice, clientToken), 401);
+  assert.equal(await report({ ...notice, revision: 43 }), 400);
+  assert.equal(await report(notice), 204);
+  assert.equal(await report(notice), 204); // A failed local notification did not consume this boot.
+  assert.deepEqual(await store.windowsUpdateStatus(id), receipt);
+  assert.equal(await report(progress), 204); // ACK lost
+  assert.equal(await report(notice), 409);
+  assert.equal(await report(progress), 409);
+  assert.equal(await report(final), 409);
+  assert.deepEqual(await store.windowsUpdateStatus(id), receipt);
+  clock.mock.mockImplementation(() => receipt.completedAt + 240000);
+  final.bootAt = receipt.completedAt + 180000;
   assert.equal(await report(final), 204);
+  assert.equal(await report(notice), 401);
+  assert.equal(await report(progress), 401);
   await send("results", outcome, 401);
   assert.equal(await report({ ...final, status: "unverified" }), 401);
   assert.deepEqual(await store.windowsUpdateStatus(id),

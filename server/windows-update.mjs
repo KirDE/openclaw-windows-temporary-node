@@ -1,3 +1,4 @@
+import { linkSync, statSync } from "node:fs";
 import { link, mkdir, readFile, readdir, stat, unlink, writeFile } from "node:fs/promises";
 import { createHash, createHmac, randomBytes, timingSafeEqual } from "node:crypto";
 import path from "node:path";
@@ -35,7 +36,7 @@ export function proposeUpdate(session, updateId, revision) {
     kind: "windows-update",
     ...target,
     createdAt,
-    expiresAt: Math.min(session.expiresAt ?? Infinity, createdAt + WINDOW_MS, scope?.until ?? Infinity),
+    expiresAt: scope?.until ?? createdAt + WINDOW_MS,
   };
 }
 
@@ -73,16 +74,23 @@ export function validateOutcome(update, body, started) {
 const digest = value => createHash("sha256").update(value).digest();
 const load = async file => JSON.parse(await readFile(file, "utf8"));
 
-export async function prepareVerifier(dir, update, body) {
-  if (!matches(update, body) || Object.keys(body).length !== 4 ||
+export async function prepareVerifier(dir, session, body) {
+  const { update } = session;
+  const late = Object.hasOwn(body ?? {}, "consentedAt");
+  if (!matches(update, body) || Object.keys(body).length !== (late ? 5 : 4) ||
+      (late && (session.client.updateConsent || !Number.isSafeInteger(body.consentedAt) ||
+        body.consentedAt < update.createdAt || body.consentedAt > Date.now())) ||
       !Number.isSafeInteger(body.bootAt) || body.bootAt <= 0 || body.bootAt >= update.createdAt) {
     throw new Error("Invalid Windows Update preparation");
   }
   await stat(path.join(dir, "delivered"));
   const proof = "wu_" + randomBytes(32).toString("hex");
-  const verifier = { hash: digest(proof).toString("hex"), bootAt: body.bootAt };
+  // Only an interactive approval without startup consent can anchor a later
+  // window. The single-use preparation freezes it before the task probe.
+  const expiresAt = late ? body.consentedAt + WINDOW_MS : update.expiresAt;
+  const verifier = { hash: digest(proof).toString("hex"), bootAt: body.bootAt, expiresAt };
   if (!await markOnce(dir, "verifier.json", JSON.stringify(verifier))) throw new Error("Preparation already used");
-  return { commandId: update.id, expiresAt: update.expiresAt, proof };
+  return { commandId: update.id, expiresAt, proof };
 }
 
 function checkProof(update, verifier, proof, body) {
@@ -105,12 +113,12 @@ export async function acceptProbe(dir, update, proof, body) {
 
 // An immutable first receipt and at most one final post-restart outcome.
 // Concurrent reports, revocation and retries must never overwrite a winner.
-async function publish(dir, name, value) {
+async function publish(dir, name, value, commit = link) {
   await mkdir(dir, { recursive: true, mode: 0o700 });
   const temp = path.join(dir, randomBytes(12).toString("hex") + ".tmp");
   await writeFile(temp, JSON.stringify(value), { flag: "wx", mode: 0o600 });
   try {
-    await link(temp, path.join(dir, name));
+    await commit(temp, path.join(dir, name));
     return true;
   } catch (error) {
     if (error.code !== "EEXIST") throw error;
@@ -153,7 +161,7 @@ async function currentReceipt(root, sessionId) {
   try {
     const receipt = await load(initial);
     if (receipt.expiresAt <= Date.now()) {
-      await Promise.all([initial, final].map(file => unlink(file).catch(error => {
+      await Promise.all([initial, final, path.join(dir, sessionId + ".boots")].map(file => unlink(file).catch(error => {
         if (error.code !== "ENOENT") throw error;
       })));
       return null;
@@ -175,28 +183,63 @@ export async function readReceipt(root, sessionId) {
   return receipt;
 }
 
-async function finish(root, id, receipt, status, bootAt) {
+// Keep the boot decision and final publication in one critical section.
+// Stage files before taking the lock. No await while another worker may be
+// waiting for SQLite on the same event loop. Process death releases the lock.
+async function transition(root, id, receipt, status, bootAt) {
+  const { DatabaseSync } = await import("node:sqlite");
+  const dir = path.join(root, "updates");
+  const finalName = id + ".final.json";
+  function commit(temp, final) {
+    const db = new DatabaseSync(path.join(dir, id + ".boots"));
+    try {
+      db.exec("PRAGMA busy_timeout = 5000; BEGIN IMMEDIATE");
+      // The initial receipt is immutable. Recheck its lifetime and terminal
+      // state under the lock, including any intervening operator revocation.
+      statSync(path.join(dir, id + ".json"));
+      if (receipt.expiresAt <= Date.now() ||
+          statSync(path.join(dir, finalName), { throwIfNoEntry: false })) throw new Error("Unauthorized");
+      if (status !== "interrupted") {
+        db.exec("CREATE TABLE IF NOT EXISTS observation (id INTEGER PRIMARY KEY, seen INTEGER NOT NULL)");
+        const last = db.prepare("SELECT seen FROM observation WHERE id = 1").get();
+        if (last && last.seen >= bootAt) throw new Error("Boot already observed");
+      }
+      if (status === "restart_pending") {
+        db.prepare("INSERT OR REPLACE INTO observation VALUES (1, ?)").run(Date.now());
+      } else if (status !== "restart_notice") {
+        linkSync(temp, final);
+      }
+      db.exec("COMMIT");
+    } finally {
+      db.close();
+    }
+  }
+
+  // A notice checks for revocation and duplicates before warning users.
+  // It never consumes a boot or acknowledges a restart request.
+  if (status === "restart_pending" || status === "restart_notice") {
+    commit();
+    return;
+  }
   delete receipt.verifier;
   const value = { ...receipt, status, bootAt, completedAt: Date.now() };
-  if (value.completedAt >= value.expiresAt ||
-      !await publish(path.join(root, "updates"), id + ".final.json", value)) {
-    throw new Error("Expired or already used");
-  }
+  if (!await publish(dir, finalName, value, commit)) throw new Error("Expired or already used");
 }
 
 export async function acceptReport(root, proof, body) {
   const receipt = await currentReceipt(root, body.sessionId);
   if (receipt?.status !== "reboot_required") throw new Error("Unauthorized");
   checkProof(receipt, receipt.verifier, proof, body);
-  if (!["verified", "unverified"].includes(body.status) || body.bootAt <= receipt.verifier.bootAt ||
+  if (!["verified", "unverified", "restart_pending", "restart_notice"].includes(body.status) ||
+      body.bootAt <= receipt.verifier.bootAt ||
       body.bootAt <= receipt.completedAt || body.bootAt > Date.now()) throw new Error("Invalid restart report");
-  await finish(root, body.sessionId, receipt, body.status, body.bootAt);
+  await transition(root, body.sessionId, receipt, body.status, body.bootAt);
 }
 
 export async function revokeVerifier(root, sessionId) {
   const receipt = await currentReceipt(root, sessionId);
   if (receipt?.status !== "reboot_required") return false;
-  await finish(root, sessionId, receipt, "interrupted");
+  await transition(root, sessionId, receipt, "interrupted");
   return true;
 }
 

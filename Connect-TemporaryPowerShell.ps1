@@ -96,25 +96,26 @@ function Confirm-UpdateScope {
     $scope = @{
         updateId = $Id.ToLowerInvariant()
         revision = $Number
-        until = [DateTimeOffset]::UtcNow.AddHours(24).ToUnixTimeMilliseconds()
     }
     # Surface missing local prerequisites while the user is still at the PC.
     $null = Get-LocalVerifierPath
     $session = New-Object -ComObject Microsoft.Update.Session
     $item = Get-WindowsUpdateItem -Session $session -Command $scope -Installed $false
-    Assert-WindowsUpdateReady -Installer ($session.CreateUpdateInstaller()) -Item $item -Deadline $scope.until
+    Assert-WindowsUpdateReady -Installer ($session.CreateUpdateInstaller()) -Item $item -Deadline ([long]::MaxValue)
     $title = $item.Title -replace '[\p{Cc}\p{Cf}]', ' '
     Write-Host "Optional one-time Windows Update approval: $title" -ForegroundColor Cyan
     Write-Host "ID: $Id | Revision: $Number | Destination: $Base"
-    Write-Host 'For up to 24 hours, this exact request can switch Temporary to Maintenance without another prompt.'
-    Write-Host 'A temporary Local Service task can check this item and report its status after restart.'
-    Write-Host 'The task cannot receive commands. Support ends after this request. Windows may finish an installation after access ends.'
-    Write-Host 'Optional restart: save your work now. If this update needs it, the console can request one Windows restart after a 30-second warning. Applications may block it.' -ForegroundColor Yellow
-    $answer = Read-Host 'Type INSTALL for this update only, or INSTALL AND RESTART to also allow one restart if required'
-    if ($answer -cnotin 'INSTALL', 'INSTALL AND RESTART') {
+    Write-Host 'Maintenance ends 24 hours after approval. Temporary access keeps its own deadline.'
+    Write-Host 'A limited Local Service task checks this revision after each boot. It cannot receive commands.'
+    Write-Host 'Support ends after this request. Windows may finish an installation after access ends.'
+    Write-Host 'Optional multiple restarts: save your work now. This revision may require any number of non-forced restarts within 24 hours.' -ForegroundColor Yellow
+    Write-Host 'Each restart requires fresh update evidence. Signed-in users must be warned at least 30 seconds before a request.' -ForegroundColor Yellow
+    $answer = Read-Host 'Type INSTALL for this update only, or INSTALL AND ALLOW MULTIPLE RESTARTS'
+    if ($answer -cnotin 'INSTALL', 'INSTALL AND ALLOW MULTIPLE RESTARTS') {
         throw 'Initial Windows Update approval declined.'
     }
-    $scope.allowRestart = $answer -ceq 'INSTALL AND RESTART'
+    $scope.until = [DateTimeOffset]::UtcNow.AddHours(24).ToUnixTimeMilliseconds()
+    $scope.allowMultipleRestarts = $answer -ceq 'INSTALL AND ALLOW MULTIPLE RESTARTS'
     return $scope
 }
 
@@ -136,7 +137,7 @@ function Get-LocalVerifierPath {
                 ([int]$rule.FileSystemRights -band 0xD0156)) { throw 'Writable verifier path.' }
         }
     }
-    if ((Get-FileHash -LiteralPath $file -Algorithm SHA256).Hash -ne '983deb4d30b461e0b03f2bab861938ebb2d86718e47efa66534462de50cde2da') {
+    if ((Get-FileHash -LiteralPath $file -Algorithm SHA256).Hash -ne 'c45689fbc01b8f85758ab91aca60134dd2b5f34a543ec5dfd8346d164610cc9d') {
         throw 'Unrecognized local verifier.'
     }
     return $file
@@ -152,7 +153,8 @@ function Protect-UpdateScope {
 }
 
 function Register-UpdateVerifier {
-    param($Command, [string]$Base, [string]$SessionId, [hashtable]$Headers)
+    param($Command, [string]$Base, [string]$SessionId, [hashtable]$Headers,
+        [bool]$AllowMultipleRestarts = $false, [long]$ConsentedAt = 0)
 
     $file = Get-LocalVerifierPath
     $origin = [uri]$Base
@@ -166,6 +168,7 @@ function Register-UpdateVerifier {
         revision = $Command.revision
         bootAt = $bootAt
     }
+    if ($ConsentedAt) { $scope.consentedAt = $ConsentedAt }
     $prepared = Invoke-RelayJson -Method POST -Uri "$Base/v1/windows-update/prepare?session=$SessionId" -Headers $Headers -Body $scope
     if ($prepared.commandId -cne $Command.id -or $prepared.expiresAt -ne $Command.expiresAt -or
         $prepared.proof -isnot [string] -or $prepared.proof -cnotmatch '\Awu_[a-f0-9]{64}\z') {
@@ -173,7 +176,9 @@ function Register-UpdateVerifier {
     }
     $scope.origin = $Base
     $scope.sessionId = $SessionId
-    $scope.createdAt = $Command.createdAt
+    $scope.createdAt = if ($ConsentedAt) { $ConsentedAt } else { $Command.createdAt }
+    $scope.Remove('consentedAt')
+    $scope.allowMultipleRestarts = $AllowMultipleRestarts
     $scope.expiresAt = $Command.expiresAt
     $scope.proof = $prepared.proof
     $scheduler = New-Object -ComObject Schedule.Service
@@ -266,29 +271,34 @@ function Invoke-ApprovedWindowsUpdate {
         Assert-WindowsUpdateReady -Installer $installer -Item $item -Deadline $Command.expiresAt
 
         $title = $item.Title -replace '[\p{Cc}\p{Cf}]', ' '
-        $deadline = [DateTimeOffset]::FromUnixTimeMilliseconds($Command.expiresAt).ToLocalTime()
+        $consentedAt = 0
         Write-Host "Windows Update: $title" -ForegroundColor Cyan
         Write-Host "ID: $($Command.updateId) | Revision: $($Command.revision)"
-        Write-Host "Approval switches Temporary to Maintenance for this item only. Deadline: $deadline."
-        Write-Host 'A temporary Local Service task can only verify this item and report its status after restart.' -ForegroundColor Yellow
-        $allowRestart = $false
+        Write-Host "Approval switches Temporary to Maintenance for this item only, for 24 hours from consent."
+        Write-Host 'A temporary Local Service task checks this revision after each boot and reports its status.' -ForegroundColor Yellow
+        $allowMultipleRestarts = $false
         Write-Host 'Support ends after this request. Closing the window cannot cancel an install already handed to Windows.'
         if ($null -ne $Consent) {
             if ($Consent.updateId -cne $Command.updateId -or $Consent.revision -ne $Command.revision -or
-                $Consent.until -lt $Command.expiresAt) {
+                $Consent.until -ne $Command.expiresAt) {
                 $outcome.status = 'denied'
                 return $outcome
             }
             Write-Host 'Using your one-time approval from session startup.' -ForegroundColor Cyan
-            $allowRestart = $Consent.ContainsKey('allowRestart') -and $Consent.allowRestart -is [bool] -and $Consent.allowRestart
-            if ($allowRestart) {
-                Write-Host 'You also approved one Windows restart if this update requires it.' -ForegroundColor Yellow
+            $allowMultipleRestarts = $Consent.ContainsKey('allowMultipleRestarts') -and $Consent.allowMultipleRestarts -is [bool] -and $Consent.allowMultipleRestarts
+            if ($allowMultipleRestarts) {
+                Write-Host 'You approved multiple non-forced restarts if this revision needs them. Save your work.' -ForegroundColor Yellow
             }
         }
         elseif ((Read-Host 'Type INSTALL to approve this update on this PC') -cne 'INSTALL') {
             $outcome.status = 'denied'
             return $outcome
         }
+        else {
+            $consentedAt = [DateTimeOffset]::UtcNow.ToUnixTimeMilliseconds()
+            $Command.expiresAt = $consentedAt + 86400000
+        }
+        $deadline = [DateTimeOffset]::FromUnixTimeMilliseconds($Command.expiresAt).ToLocalTime()
 
         # The local prompt may have been open for a long time. Recheck the
         # exact revision, then consume a one-time server approval before Install.
@@ -298,7 +308,8 @@ function Invoke-ApprovedWindowsUpdate {
         $installer.Updates = $collection
         $installer.AllowSourcePrompts = $false
         Assert-WindowsUpdateReady -Installer $installer -Item $item -Deadline $Command.expiresAt
-        $verifier = Register-UpdateVerifier -Command $Command -Base $Base -SessionId $SessionId -Headers $Headers
+        $verifier = Register-UpdateVerifier -Command $Command -Base $Base -SessionId $SessionId -Headers $Headers `
+            -AllowMultipleRestarts $allowMultipleRestarts -ConsentedAt $consentedAt
         $approval = Invoke-RelayJson -Method POST -Uri "$Base/v1/windows-update/start?session=$SessionId" -Headers $Headers -Body @{
             commandId = $Command.id
             updateId = $Command.updateId
@@ -320,7 +331,7 @@ function Invoke-ApprovedWindowsUpdate {
         }
         elseif ($result.RebootRequired -or $detail.RebootRequired) {
             $outcome.status = 'reboot_required'
-            if ($allowRestart) { $RestartContext.verifier = $verifier }
+            if ($allowMultipleRestarts) { $RestartContext.verifier = $verifier }
         }
         elseif ((New-Object -ComObject Microsoft.Update.SystemInfo).RebootRequired) {
             # A system-wide flag alone cannot authorize a restart for this item.
@@ -330,7 +341,7 @@ function Invoke-ApprovedWindowsUpdate {
             $installed = Get-WindowsUpdateItem -Session $session -Command $Command -Installed $true
             if ($installed.RebootRequired) {
                 $outcome.status = 'reboot_required'
-                if ($allowRestart) { $RestartContext.verifier = $verifier }
+                if ($allowMultipleRestarts) { $RestartContext.verifier = $verifier }
             }
             elseif ([DateTimeOffset]::UtcNow.ToUnixTimeMilliseconds() -lt $Command.expiresAt) {
                 $outcome.status = 'verified'
@@ -363,9 +374,9 @@ function Invoke-ApprovedUpdateRestart {
     param($Command, $Consent, $Verifier, $Result, [string]$Base, [string]$SessionId, [hashtable]$Headers)
 
     try {
-        if ($null -eq $Consent -or $Consent.allowRestart -isnot [bool] -or -not $Consent.allowRestart -or
+        if ($null -eq $Consent -or $Consent.allowMultipleRestarts -isnot [bool] -or -not $Consent.allowMultipleRestarts -or
             $Consent.updateId -cne $Command.updateId -or $Consent.revision -ne $Command.revision -or
-            $Consent.until -lt $Command.expiresAt -or $Result.commandId -cne $Command.id -or
+            $Consent.until -ne $Command.expiresAt -or $Result.commandId -cne $Command.id -or
             $Result.status -cne 'reboot_required' -or $Verifier.name -cne "Temporary-WindowsUpdate-$($Command.id)") {
             throw 'Invalid restart consent or handoff.'
         }
@@ -392,7 +403,7 @@ function Invoke-ApprovedUpdateRestart {
         Request-LocalWindowsRestart
     }
     catch {
-        Write-Warning 'Automatic restart could not be confirmed. No further attempt will be made. Installation remains unverified.'
+        Write-Warning 'Automatic restart could not be confirmed. No retry on this boot. Installation remains unverified.'
     }
 }
 
@@ -414,7 +425,7 @@ $clientInfo = @{
 
 $updateConsent = Confirm-UpdateScope -Id $UpdateId -Number $Revision -Administrator $isAdmin -Base $base
 if ($updateConsent) {
-    # Restart consent never leaves this foreground process.
+    # Restart consent stays on this PC and cannot be supplied by the Gateway.
     $clientInfo.updateConsent = @{
         updateId = $updateConsent.updateId
         revision = $updateConsent.revision

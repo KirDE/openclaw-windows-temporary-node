@@ -77,7 +77,8 @@ export class RelayStore {
       if (!SESSION_ID_PATTERN.test(name)) continue;
       try {
         const session = await this.readSession(name);
-        const sessionExpired = session.expiresAt !== null && session.expiresAt <= now();
+        const deadline = session.maintenance ? session.update.expiresAt : session.expiresAt;
+        const sessionExpired = deadline !== null && deadline <= now();
         const abandonedJoinExpired = !session.enrolledAt && session.joinExpiresAt <= now();
         if (sessionExpired || abandonedJoinExpired || session.revokedAt ||
             (session.update && await readReceipt(this.root, name))) await this.destroySession(session);
@@ -93,16 +94,23 @@ export class RelayStore {
   }
 
   async readSession(sessionId) {
-    return readJson(path.join(this.sessionDir(sessionId), "session.json"));
+    const dir = this.sessionDir(sessionId);
+    const session = await readJson(path.join(dir, "session.json"));
+    if (session.update && (await readdir(dir)).includes("approved")) {
+      const verifier = await readJson(path.join(dir, "verifier.json"));
+      session.update.expiresAt = verifier.expiresAt ?? session.update.expiresAt;
+      session.maintenance = true;
+    }
+    return session;
   }
 
   async writeSession(session) {
     await atomicJson(path.join(this.sessionDir(session.id), "session.json"), session);
   }
 
-  assertActive(session) {
+  assertActive(session, deadline = session.expiresAt) {
     if (session.revokedAt) throw new Error("Session revoked");
-    if (session.expiresAt !== null && session.expiresAt <= now()) throw new Error("Session expired");
+    if (deadline !== null && deadline <= now()) throw new Error("Session expired");
   }
 
   async createSession({
@@ -193,10 +201,14 @@ export class RelayStore {
   async authenticate(sessionId, token) {
     const session = await this.readSession(sessionId);
     this.assertActive(session);
+    return this.#checkToken(session, token);
+  }
+
+  async #checkToken(session, token) {
     if (!session.clientTokenHash || !safeEqualHex(session.clientTokenHash, hash(String(token ?? "")))) {
       throw new Error("Unauthorized session token");
     }
-    if (session.update && await readReceipt(this.root, sessionId)) throw new Error("Session revoked");
+    if (session.update && await readReceipt(this.root, session.id)) throw new Error("Session revoked");
     return session;
   }
 
@@ -232,7 +244,7 @@ export class RelayStore {
         throw new Error("Windows Update requires an empty queue");
       }
       session.update = proposeUpdate(session, updateId, revision);
-      session.expiresAt = session.update.expiresAt;
+      session.expiresAt = Math.min(session.expiresAt ?? Infinity, session.update.expiresAt);
       await this.writeSession(session);
       return session.update;
     });
@@ -240,7 +252,7 @@ export class RelayStore {
 
   async prepareWindowsUpdate(sessionId, token, body) {
     const session = await this.authenticate(sessionId, token);
-    return prepareVerifier(this.sessionDir(sessionId), session.update, body);
+    return prepareVerifier(this.sessionDir(sessionId), session, body);
   }
 
   async reportWindowsUpdate(proof, body) {
@@ -260,19 +272,18 @@ export class RelayStore {
     await stat(path.join(dir, "delivered"));
     if (!(await readdir(dir)).includes("ready")) throw new Error("Missing verifier readiness");
     if (!await markOnce(dir, "approved")) throw new Error("Approval already used");
-    await this.authenticate(sessionId, token);
-    return { commandId: session.update.id, expiresAt: session.expiresAt };
+    const approved = await this.authenticate(sessionId, token);
+    return { commandId: approved.update.id, expiresAt: approved.update.expiresAt };
   }
 
   async windowsUpdateStatus(sessionId) {
-    const dir = this.sessionDir(sessionId);
+    assertId(sessionId, SESSION_ID_PATTERN, "session ID");
     const receipt = await readReceipt(this.root, sessionId);
     if (receipt) return receipt;
     const session = await this.readSession(sessionId);
-    this.assertActive(session);
+    this.assertActive(session, session.maintenance ? session.update.expiresAt : session.expiresAt);
     if (!session.update) throw new Error("No Windows Update requested");
-    const names = await readdir(dir);
-    return { ...session.update, status: names.includes("approved") ? "maintenance" : "pending" };
+    return { ...session.update, status: session.maintenance ? "maintenance" : "pending" };
   }
 
   async enqueueCommand(sessionId, script, timeoutSeconds) {
@@ -317,7 +328,12 @@ export class RelayStore {
   }
 
   async saveActiveResult(sessionId, token, result) {
-    const session = await this.authenticate(sessionId, token);
+    const session = await this.readSession(sessionId);
+    // Only the foreground outcome of an already started installation can
+    // cross the access deadline. No other endpoint uses this exception.
+    const outcome = session.maintenance && result?.commandId === session.update.id;
+    this.assertActive(session, outcome ? session.update.expiresAt : session.expiresAt);
+    await this.#checkToken(session, token);
     if (session.update) {
       // The script left the queue before its ACK reached the foreground client.
       // A retry can only acknowledge that exact stored result, never consume the update.
@@ -329,7 +345,7 @@ export class RelayStore {
       }
       const names = await readdir(this.sessionDir(sessionId));
       if (!names.includes("delivered")) throw new Error("Invalid Windows Update delivery");
-      validateOutcome(session.update, result, names.includes("approved"));
+      validateOutcome(session.update, result, session.maintenance);
       // A transient write error must leave the original handoff retryable.
       if (!await recordUpdate(this.root, session, result.status, token)) throw new Error("Invalid or expired result");
       await this.removeSessionFiles(session);
