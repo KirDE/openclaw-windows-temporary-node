@@ -71,8 +71,11 @@ Use the following as agent or workspace instructions:
 > For Windows Update, use the [single-update workflow](README.md#one-windows-update-from-a-temporary-session)
 > with the local client and verifier and the dedicated `windows-update` action.
 > Never queue an update as a script. The PC user can approve the exact
-> revision once at startup or when requested. This operation ends support
-> automatically. Read `windows-update-status` before the deadline. Only
+> revision once at startup or when requested. Only the initial local answer
+> `INSTALL AND RESTART` allows the console to request one non-forced restart
+> after the Gateway accepts the pending status. `INSTALL` alone never does.
+> This operation ends support automatically. Read `windows-update-status`
+> before the deadline. Only
 > `verified` confirms installation. Treat `reboot_required` as pending.
 
 The agent needs `exec` permission for `node`, access to this checkout, and

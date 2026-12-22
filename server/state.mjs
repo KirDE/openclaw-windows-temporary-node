@@ -9,6 +9,7 @@ import {
 
 const SESSION_ID_PATTERN = /^[a-f0-9]{24}$/u;
 const COMMAND_ID_PATTERN = /^[a-f0-9]{24}$/u;
+const COMMAND_TEMP_PATTERN = /^[a-f0-9]{24}\.json\.\d+\.[a-f0-9]{24}\.tmp$/u;
 const DEFAULT_JOIN_TTL_MS = 30 * 60_000;
 
 function now() {
@@ -199,25 +200,37 @@ export class RelayStore {
     return session;
   }
 
-  // Operator processes share the filesystem. Serialize admission so an update
-  // can only take over an empty queue, and no script can race in behind it.
+  // Keep the lock file stable for the lifetime of the session. SQLite's
+  // exclusive transaction holds an OS lock, released even on process death.
+  // Never unlink the file to unlock it: another writer could hold it already.
   async withQueue(sessionId, enqueue) {
     const dir = this.sessionDir(sessionId);
-    if (!await markOnce(dir, "enqueue.lock")) throw new Error("Queue busy");
+    const { DatabaseSync } = await import("node:sqlite");
+    const lock = new DatabaseSync(path.join(dir, "enqueue.lock"));
     try {
+      try {
+        lock.exec("BEGIN EXCLUSIVE");
+      } catch (error) {
+        if (error.errcode === 5) throw new Error("Queue busy", { cause: error }); // SQLITE_BUSY
+        throw error;
+      }
       const session = await this.readSession(sessionId);
       this.assertActive(session);
       if (!session.enrolledAt) throw new Error("Client is not connected");
       if (session.update) throw new Error("Session reserved for Windows Update");
       return await enqueue(session, path.join(dir, "commands"));
     } finally {
-      await unlink(path.join(dir, "enqueue.lock")).catch(() => {});
+      lock.close();
     }
   }
 
   async enqueueWindowsUpdate(sessionId, updateId, revision) {
     return this.withQueue(sessionId, async (session, directory) => {
-      if ((await readdir(directory)).length) throw new Error("Windows Update requires an empty queue");
+      // Under the exclusive lock, atomicJson staging files can only be
+      // abandoned writes. All other entries still block update admission.
+      if ((await readdir(directory)).some(name => !COMMAND_TEMP_PATTERN.test(name))) {
+        throw new Error("Windows Update requires an empty queue");
+      }
       session.update = proposeUpdate(session, updateId, revision);
       session.expiresAt = session.update.expiresAt;
       await this.writeSession(session);
@@ -280,7 +293,11 @@ export class RelayStore {
   async nextCommand(sessionId, token) {
     const session = await this.authenticate(sessionId, token);
     if (session.update) {
-      return await markOnce(this.sessionDir(sessionId), "delivered") ? session.update : null;
+      // Offering the proposal does not mean the GET response arrived. Only
+      // /start consumes the single-use approval after the verifier probe.
+      const dir = this.sessionDir(sessionId);
+      await markOnce(dir, "delivered");
+      return (await readdir(dir)).includes("approved") ? null : session.update;
     }
     const directory = path.join(this.sessionDir(sessionId), "commands");
     const names = (await readdir(directory)).filter((name) => COMMAND_ID_PATTERN.test(name.replace(/\.json$/u, ""))).sort();

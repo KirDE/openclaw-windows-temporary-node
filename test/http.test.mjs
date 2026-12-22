@@ -160,7 +160,8 @@ test("Windows Update uses one authenticated handoff and returns a receipt after 
   await send("windows-update/start", start, 401);
   assert.deepEqual(await send("commands", null, 200), command);
   assert.equal(Object.hasOwn(command, "script"), false);
-  await send("commands", null, 204);
+  // The first GET response can be lost before the foreground client sees it.
+  assert.deepEqual(await send("commands", null, 200), command);
   await send("windows-update/start", start, 401, "wrong");
   await send("results", outcome, 400);
   await send("windows-update/start", { ...start, revision: 43 }, 400);
@@ -187,6 +188,7 @@ test("Windows Update uses one authenticated handoff and returns a receipt after 
   assert.equal(await report({ ...probe, script: "bad" }), 400);
   assert.equal(await report(probe), 204);
   assert.equal(await report(probe), 400);
+  assert.deepEqual(await send("commands", null, 200), command);
   assert.deepEqual(await send("windows-update/start", start, 200), { commandId: command.id, expiresAt: command.expiresAt });
   assert.equal((await store.windowsUpdateStatus(id)).status, "maintenance");
   await send("windows-update/start", start, 400);
@@ -250,7 +252,7 @@ test("lost script ACK across update reservation preserves the pending update", a
   assert.equal(await send({ ...result, commandId: "b".repeat(24) }), 400);
   assert.deepEqual(await store.nextCommand(id, clientToken), update);
   assert.equal(await send(result), 200);
-  assert.equal(await store.nextCommand(id, clientToken), null);
+  assert.deepEqual(await store.nextCommand(id, clientToken), update);
   assert.equal((await store.windowsUpdateStatus(id)).status, "pending");
   assert.equal((await store.readResult(id, command.id)).output, "done");
 });

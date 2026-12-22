@@ -7,7 +7,7 @@ $errors = $null
 $ast = [System.Management.Automation.Language.Parser]::ParseFile(
     (Resolve-Path "$PSScriptRoot/../Connect-TemporaryPowerShell.ps1"), [ref]$tokens, [ref]$errors)
 if ($errors.Count) { throw ($errors | Out-String) }
-foreach ($name in 'Confirm-UpdateScope', 'Get-WindowsUpdateItem', 'Assert-WindowsUpdateReady', 'Invoke-ApprovedWindowsUpdate') {
+foreach ($name in 'Confirm-UpdateScope', 'Get-WindowsUpdateItem', 'Assert-WindowsUpdateReady', 'Invoke-ApprovedWindowsUpdate', 'Invoke-ApprovedUpdateRestart') {
     $definition = $ast.Find({
         param($node)
         $node -is [System.Management.Automation.Language.FunctionDefinitionAst] -and $node.Name -eq $name
@@ -47,7 +47,7 @@ function New-Object {
     param($ComObject)
     switch ($ComObject) {
         'Microsoft.Update.Session' { return $fakeSession }
-        'Microsoft.Update.SystemInfo' { return @{ RebootRequired = $case -eq 'pending' } }
+        'Microsoft.Update.SystemInfo' { return @{ RebootRequired = $case -eq 'pending' -or ($case -eq 'systemOnly' -and $script:installs -gt 0) } }
         'Microsoft.Update.UpdateColl' { return ,([Collections.ArrayList]@()) }
         default { throw 'Unexpected COM object' }
     }
@@ -119,6 +119,7 @@ function Test-Scenario {
     if ($case -eq 'expired') { $command.expiresAt = $now }
     if ($case -eq 'oversize') { $command.expiresAt = $now + 86400000 }
     if ($case -eq 'extra') { $command | Add-Member NoteProperty script 'unexpected' }
+    if ($case -eq 'remoteRestart') { $command | Add-Member NoteProperty allowRestart $true }
     if ($case -eq 'invalid') { $command.updateId = "bad' or IsInstalled=0" }
     $consent = $null
     if ($case -eq 'declineStartup') {
@@ -148,7 +149,7 @@ function Test-Scenario {
     }
 }
 
-foreach ($testCase in 'standard', 'redirected', 'expired', 'oversize', 'extra', 'invalid', 'uncached', 'pending', 'eula', 'ambiguous') {
+foreach ($testCase in 'standard', 'redirected', 'expired', 'oversize', 'extra', 'remoteRestart', 'invalid', 'uncached', 'pending', 'eula', 'ambiguous') {
     Test-Scenario $testCase not_ready
 }
 Test-Scenario deny denied 1
@@ -224,3 +225,140 @@ foreach ($failReport in $false, $true) {
         $script:polls -ne 1 -or $script:closed -ne [int]$failReport) { throw 'Trusted session did not fail closed' }
 }
 Write-Output 'Trusted session approval and cleanup passed.'
+
+# Inspect the one native call as text only. Never load the production restart
+# function into this test process, even on Windows CI.
+$native = $ast.Find({
+    param($node)
+    $node -is [System.Management.Automation.Language.FunctionDefinitionAst] -and $node.Name -eq 'Request-LocalWindowsRestart'
+}, $true)
+if ($native.Body.EndBlock.Statements[0].Extent.Text -cne "& (Join-Path ([Environment]::SystemDirectory) 'shutdown.exe') /r /t 0") {
+    throw 'Only the fixed local, non-forcing Windows restart is allowed.'
+}
+
+$source = $ast.Extent.Text
+$start = $source.IndexOf('$updateConsent = Confirm-UpdateScope', [StringComparison]::Ordinal)
+$end = $source.IndexOf('$secureCode = Read-Host', [StringComparison]::Ordinal)
+$startup = [scriptblock]::Create($source.Substring($start, $end - $start))
+function Test-ForegroundRestart {
+    param([string]$Scenario, [string]$Expected)
+
+    $case = 'restart'
+    if ($Scenario -in 'success', 'systemOnly', 'itemRestart') { $case = $Scenario }
+    $script:deleted = $script:installs = $script:prompts = $script:approvals = $script:searches = 0
+    $fakeInstaller.IsBusy = $false
+    $events = [Collections.Generic.List[string]]::new()
+    $posts = [Collections.Generic.List[string]]::new()
+    $sessionId = 'test'
+    $base = 'https://test.invalid'
+    $clientToken = 'mock'
+    $headers = @{}
+    $isAdmin = $true
+    $pollSeconds = 2
+    $clientInfo = @{}
+    $now = [DateTimeOffset]::UtcNow.ToUnixTimeMilliseconds()
+    $updateId = '12345678-9abc-4def-8123-456789012345'
+    $revision = 42
+    $proposal = [pscustomobject]@{
+        id = 'a' * 24
+        kind = 'windows-update'
+        updateId = $updateId
+        revision = $revision
+        createdAt = $now - 1000
+        expiresAt = $now + 600000
+    }
+    $command = $proposal
+    function Read-Host {
+        $script:prompts++
+        if ($script:prompts -ne 1) { throw 'Unexpected prompt' }
+        if ($Scenario -in 'installOnly', 'lateConsent') { return 'INSTALL' }
+        return 'INSTALL AND RESTART'
+    }
+    function Register-UpdateVerifier {
+        param($Command, $Base, $SessionId, $Headers)
+        $events.Add('probe')
+        $folder = [pscustomobject]@{}
+        $folder | Add-Member ScriptMethod DeleteTask { $script:deleted++ }
+        $folder | Add-Member ScriptMethod GetTask {
+            param($name)
+            $events.Add('check')
+            $xml = if ($Scenario -eq 'changedTask') { 'replacement' } else { 'original' }
+            return @{ Enabled = $Scenario -ne 'disabled'; State = 3; LastTaskResult = 0; Definition = @{ XmlText = $xml } }
+        }
+        return @{ folder = $folder; name = "Temporary-WindowsUpdate-$($Command.id)"; xml = 'original'; file = 'mock' }
+    }
+    function Start-Sleep {
+        param($Seconds)
+        if ($Seconds -eq 30) {
+            $events.Add('warning')
+            if ($Scenario -eq 'expired') { $proposal.expiresAt = $now - 1 }
+        }
+        elseif ($Seconds -eq 2) { $events.Add('retry') }
+        else { throw 'Unexpected delay' }
+        if ($events.Count -gt 15) { throw 'Retry loop' }
+    }
+    function Request-LocalWindowsRestart {
+        $events.Add('restart')
+        if ($Scenario -eq 'blocked') { throw 'Application blocked restart' }
+    }
+    function Invoke-RelayJson {
+        param($Method, $Uri, $Headers, $Body)
+        if ($Method -eq 'GET' -and $Uri -eq "$base/v1/commands?session=test") {
+            $events.Add('get')
+            if ($Scenario -eq 'lostGet' -and $events.Count -eq 1) { throw [Net.WebException]::new('GET lost') }
+            return $proposal
+        }
+        if ($Method -ne 'POST') { throw 'Unexpected method' }
+        if ($Uri -eq "$base/v1/windows-update/start?session=test") {
+            $events.Add('start')
+            $script:approvals++
+            return @{ commandId = $proposal.id; expiresAt = $proposal.expiresAt }
+        }
+        if ($Uri -eq "$base/v1/close?session=test") { $events.Add('close'); return }
+        if ($Uri -ne "$base/v1/results?session=test") { throw 'Unexpected POST' }
+        $events.Add('post')
+        $posts.Add(($Body | ConvertTo-Json -Compress))
+        if ($Scenario -eq 'badReceipt' -and $posts.Count -eq 2) { return [pscustomobject]@{ ok = 'true' } }
+        if ($Scenario -eq 'lostAck' -and $posts.Count -eq 1) { throw [TimeoutException]::new('Lost ACK') }
+        if ($Scenario -eq 'rejected' -or ($Scenario -eq 'revoked' -and $posts.Count -eq 2)) {
+            $errorResponse = [Exception]::new('Revoked')
+            $errorResponse | Add-Member NoteProperty Response ([pscustomobject]@{ StatusCode = 401 })
+            throw $errorResponse
+        }
+        return [pscustomobject]@{ ok = $true }
+    }
+
+    if ($Scenario -eq 'lateConsent') { $updateConsent = $null }
+    else {
+        . $startup 6>$null
+        if ($clientInfo.updateConsent.Count -ne 3 -or $clientInfo.updateConsent.ContainsKey('allowRestart')) {
+            throw 'Restart consent left the foreground client'
+        }
+    }
+    try { & $loop 6>$null 3>$null }
+    catch {
+        if ($Scenario -ne 'rejected' -or $_.Exception.Message -notmatch 'revoked') { throw }
+    }
+    if (($events -join ' ') -ne $Expected -or $script:prompts -ne 1 -or $script:installs -ne 1 -or $script:approvals -ne 1) {
+        throw "$Scenario got [$events], prompts $script:prompts, installs $script:installs, approvals $script:approvals"
+    }
+    foreach ($post in $posts) {
+        if ($post -cne $posts[0]) { throw 'Changed result during restart confirmation' }
+    }
+}
+
+Test-ForegroundRestart lostGet 'get retry get probe start post warning post check restart'
+Test-ForegroundRestart lostAck 'get probe start post retry post warning post check restart'
+Test-ForegroundRestart itemRestart 'get probe start post warning post check restart'
+Test-ForegroundRestart blocked 'get probe start post warning post check restart'
+Test-ForegroundRestart installOnly 'get probe start post'
+Test-ForegroundRestart lateConsent 'get probe start post'
+Test-ForegroundRestart systemOnly 'get probe start post'
+Test-ForegroundRestart success 'get probe start post'
+Test-ForegroundRestart rejected 'get probe start post close'
+Test-ForegroundRestart revoked 'get probe start post warning post'
+Test-ForegroundRestart badReceipt 'get probe start post warning post'
+Test-ForegroundRestart expired 'get probe start post warning'
+Test-ForegroundRestart disabled 'get probe start post warning post check'
+Test-ForegroundRestart changedTask 'get probe start post warning post check'
+Write-Output 'Foreground-only restart consent, delivery, readiness and cancellation passed.'

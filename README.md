@@ -182,10 +182,18 @@ connection. Replace the sample GUID and revision with the agreed values.
 ```
 
 The user checks the locally resolved title, GUID, revision and destination,
-then types `INSTALL` once. Declining ends this launch. For that same update,
-the later switch to Maintenance displays a notice without a second prompt.
+then chooses one of two exact answers at this first local prompt.
+
+- `INSTALL` approves only the installation.
+- `INSTALL AND RESTART` also permits one non-forced Windows restart if this
+  item requires it. Save work before choosing this option.
+
+Any other answer ends this launch. The restart choice stays in the foreground
+process. The Gateway and the verifier cannot request a restart. For that same
+update, the switch to Maintenance displays a notice without a second prompt.
 If the initial selection is omitted, the PC prompts at request time, even
-in a trusted session. Neither path authorizes another revision.
+in a trusted session. That later prompt offers installation only. Neither
+path authorizes another revision.
 
 With the command queue empty, request the agreed item and check its status
 locally on the Gateway.
@@ -196,7 +204,9 @@ node operator.mjs windows-update-status --session SESSION_ID
 ```
 
 The request reserves the session immediately. The Gateway rejects scripts,
-URLs, additional updates and subsequent commands. The deadline is the
+URLs, additional updates and subsequent commands. A lost GET can be retried
+until the single-use start acknowledgment. Each GET offers the same ID,
+revision and deadline. Only one start can succeed. The deadline is the
 earliest of the session expiry, 24 hours after the request and 24 hours after
 any initial approval. The default 30-minute session therefore provides at
 most 30 minutes including the restart. Allow enough time when creating it.
@@ -207,8 +217,23 @@ task and runs it immediately. That probe must find the same uninstalled
 revision offline and successfully post readiness to the Gateway. Only
 then can the client consume the single-use start acknowledgment and call
 Windows Update Agent. A failed prerequisite blocks installation.
-Windows alone handles any restart and pending servicing. Revocation or
-expiry blocks a new start but cannot cancel work already handed to Windows.
+Revocation or expiry blocks a new start but cannot cancel work already
+handed to Windows.
+
+**Optional restart.** After a successful install that specifically requires
+a restart, the console waits for the Gateway to acknowledge `reboot_required`.
+With startup permission, it displays a 30-second warning. Ctrl+C cancels the
+request during this interval. The console then reconfirms the pending receipt
+and rechecks the task definition, readiness, local verifier and deadline.
+Failure of any check skips the restart. The window must accommodate the
+warning and the task's one-minute boot delay. Allow additional time for
+Windows servicing, startup and network availability.
+
+The console requests a local restart once using
+[`shutdown.exe /r /t 0`](https://learn.microsoft.com/en-us/windows-server/administration/windows-commands/shutdown).
+The warning runs in PowerShell because a positive Windows shutdown timeout
+implicitly forces applications closed. Applications may block this request.
+The console never retries it. Windows handles any further servicing.
 
 | Operator status | Meaning |
 | --- | --- |

@@ -8,7 +8,7 @@ $worker = Join-Path $root 'Verify-WindowsUpdate.ps1'
 $pin = (Get-FileHash $worker -Algorithm SHA256).Hash
 if ((Get-Content $client -Raw) -notmatch $pin) { throw 'Verifier pin mismatch' }
 $code = Get-Content $worker -Raw
-if ($code -match 'Invoke-Expression|ScriptBlock|Start-Process|Start-Job|CreateUpdateInstaller|Download|/commands|clientToken|Bearer|Restart-Computer') {
+if ($code -match 'Invoke-Expression|ScriptBlock|Start-Process|Start-Job|CreateUpdateInstaller|Download|/commands|clientToken|Bearer|Restart-Computer|shutdown\.exe|Request-LocalWindowsRestart') {
     throw 'Verifier must remain read-only'
 }
 
@@ -105,7 +105,7 @@ $service = [pscustomobject]@{}
 $service | Add-Member ScriptMethod Connect {}
 $service | Add-Member ScriptMethod GetFolder { return $this }
 $service | Add-Member ScriptMethod NewTask {
-    return @{ Actions = New-FakeCollection; Triggers = New-FakeCollection; Settings = @{}; RegistrationInfo = @{}; Principal = @{} }
+    return @{ Actions = New-FakeCollection; Triggers = New-FakeCollection; Settings = @{}; RegistrationInfo = @{}; Principal = @{}; XmlText = 'mock-definition' }
 }
 $service | Add-Member ScriptMethod RegisterTaskDefinition {
     param($name, $definition, $flags, $principal, $password, $logon, $acl)
@@ -133,7 +133,7 @@ foreach ($probeResult in 1, 0) {
         if ($_.Exception.Message -ne 'Verifier probe failed.' -or $probeResult -eq 0) { throw }
     }
 }
-if ($script:runs -ne 2 -or $script:removed -ne 1) { throw 'Readiness or cleanup failed' }
+if ($script:runs -ne 2 -or $script:removed -ne 1 -or $task.xml -ne 'mock-definition') { throw 'Readiness or cleanup failed' }
 
 function Test-Verification {
     param($Expected, $Delete, $Reply = 204)

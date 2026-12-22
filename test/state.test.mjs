@@ -1,4 +1,6 @@
 import assert from "node:assert/strict";
+import { spawn } from "node:child_process";
+import { once } from "node:events";
 import { mkdtemp, rm } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import path from "node:path";
@@ -120,6 +122,47 @@ test("concurrent operators cannot mix scripts with an update", async (t) => {
   assert.match(results.find(r => r.status === "rejected").reason.message, /busy|reserved|empty queue/u);
 });
 
+test("a live queue owner excludes both writers and a killed owner releases the queue", async (t) => {
+  const store = await fixture(t);
+  const { session: { id }, joinCode } = await store.createSession();
+  const { clientToken } = await store.enroll(joinCode, { windowsUpdate: true });
+  const owner = spawn(process.execPath, ["--input-type=module", "--eval", `
+    import { writeFileSync, writeSync } from "node:fs";
+    import path from "node:path";
+    const { RelayStore } = await import(process.argv[1]);
+    await new RelayStore(process.argv[2]).withQueue(process.argv[3], async (session, directory) => {
+      // Simulate process death between atomicJson's write and rename.
+      writeFileSync(path.join(directory, "a".repeat(24) + ".json." + process.pid + "." + "b".repeat(24) + ".tmp"), "{");
+      writeSync(1, "locked");
+      await new Promise(resolve => setTimeout(resolve, 30000));
+    });
+  `, new URL("../server/state.mjs", import.meta.url).href, store.root, id],
+  { stdio: ["ignore", "pipe", "inherit"] });
+  const exited = once(owner, "exit");
+  try {
+    const ready = await Promise.race([once(owner.stdout, "data"), exited]);
+    assert.equal(String(ready[0]), "locked");
+    await assert.rejects(store.enqueueCommand(id, "Get-Date"), /Queue busy/u);
+    await assert.rejects(store.enqueueWindowsUpdate(id, updateId, 42), /Queue busy/u);
+    assert.equal(await store.nextCommand(id, clientToken), null);
+  } finally {
+    owner.kill("SIGKILL"); // No JS finally handler can release the lock.
+    const [code, signal] = await exited;
+    assert.ok(signal || code !== 0, "the owner must exit without completing its callback");
+  }
+  const successor = spawn(process.execPath, [
+    "operator.mjs", "windows-update", "--session", id, "--update-id", updateId, "--revision", "42",
+  ], {
+    env: { ...process.env, OPENCLAW_POWERSHELL_RELAY_DIR: store.root },
+    stdio: ["ignore", "ignore", "inherit"],
+  });
+  assert.deepEqual(await once(successor, "exit"), [0, null]);
+  await assert.rejects(store.enqueueCommand(id, "Get-Date"), /reserved/u);
+  const update = await store.nextCommand(id, clientToken);
+  assert.equal(update.updateId, updateId);
+  assert.equal(update.revision, 42);
+});
+
 test("close or revoke during approval leaves no command channel or success", async (t) => {
   const store = await fixture(t);
   for (const action of ["close", "revoke"]) {
@@ -142,7 +185,8 @@ test("even trusted sessions and retained receipts expire within 24 hours", async
     const { clientToken } = await store.enroll(joinCode, { windowsUpdate: true });
     const update = await store.enqueueWindowsUpdate(id, updateId, 42);
     assert.equal(update.expiresAt, Date.now() + 86400000);
-    await store.nextCommand(id, clientToken);
+    await store.nextCommand(id, clientToken); // lost GET
+    assert.deepEqual(await new RelayStore(store.root).nextCommand(id, clientToken), update);
     const start = { commandId: update.id, updateId, revision: 42 };
     if (complete) {
       const prepare = { ...start, bootAt: update.createdAt - 10000 };
@@ -151,6 +195,7 @@ test("even trusted sessions and retained receipts expire within 24 hours", async
       const starts = await Promise.allSettled([store.startWindowsUpdate(id, clientToken, start),
         new RelayStore(store.root).startWindowsUpdate(id, clientToken, start)]);
       assert.equal(starts.filter(r => r.status === "fulfilled").length, 1);
+      assert.equal(await store.nextCommand(id, clientToken), null);
       await store.saveResult(id, clientToken, { commandId: update.id, status: "verified" });
       assert.equal((await store.windowsUpdateStatus(id)).status, "verified");
     }
