@@ -41,6 +41,14 @@ test("operator creates a trusted session with explicit flags", async (t) => {
   assert.equal(status.requiresApproval, false);
 });
 
+test("operator creates a numeric code only when asked", async (t) => {
+  const env = await fixture(t);
+  const create = async (...args) => JSON.parse((await execFile(process.execPath, [operatorPath, "create", ...args], { env })).stdout);
+  assert.match((await create("--simple-code", "--ttl-minutes", "120")).joinCode, /^\d{3}-\d{3}-\d{3}$/u);
+  assert.match((await create()).joinCode, /^.{8}-.{8}$/u);
+  await assert.rejects(create("--simple-code", "123"), /takes no value/u);
+});
+
 test("operator rejects contradictory expiry options", async (t) => {
   const env = await fixture(t);
   await assert.rejects(

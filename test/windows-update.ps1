@@ -7,13 +7,15 @@ $errors = $null
 $ast = [System.Management.Automation.Language.Parser]::ParseFile(
     (Resolve-Path "$PSScriptRoot/../Connect-TemporaryPowerShell.ps1"), [ref]$tokens, [ref]$errors)
 if ($errors.Count) { throw ($errors | Out-String) }
-foreach ($name in 'Confirm-UpdateScope', 'Get-WindowsUpdateItem', 'Assert-WindowsUpdateReady', 'Invoke-ApprovedWindowsUpdate', 'Invoke-ApprovedUpdateRestart') {
+foreach ($name in 'Get-ClientText', 'Confirm-UpdateScope', 'Get-WindowsUpdateItem', 'Assert-WindowsUpdateReady', 'Invoke-ApprovedWindowsUpdate', 'Invoke-ApprovedUpdateRestart') {
     $definition = $ast.Find({
         param($node)
         $node -is [System.Management.Automation.Language.FunctionDefinitionAst] -and $node.Name -eq $name
     }, $true)
     . ([scriptblock]::Create($definition.Extent.Text))
 }
+
+$text = Get-ClientText -Name en
 
 $mockFolder = [pscustomobject]@{}
 $mockFolder | Add-Member ScriptMethod DeleteTask {
@@ -243,7 +245,7 @@ if ($native.Body.EndBlock.Statements[0].Extent.Text -cne "& (Join-Path ([Environ
 
 $source = $ast.Extent.Text
 $start = $source.IndexOf('$updateConsent = Confirm-UpdateScope', [StringComparison]::Ordinal)
-$end = $source.IndexOf('$secureCode = Read-Host', [StringComparison]::Ordinal)
+$end = $source.IndexOf('if ($CreateShortcut)', [StringComparison]::Ordinal)
 $startup = [scriptblock]::Create($source.Substring($start, $end - $start))
 $noticePath = (Resolve-Path "$PSScriptRoot/../Verify-WindowsUpdate.ps1").Path
 function Test-ForegroundRestart {

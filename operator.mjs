@@ -4,7 +4,7 @@ import { RelayStore } from "./server/state.mjs";
 
 function usage() {
   console.error(`Usage:
-  node operator.mjs create [--ttl-minutes 30 | --no-expiry] [--no-confirmation] [--timeout-seconds 120]
+  node operator.mjs create [--ttl-minutes 30 | --no-expiry] [--no-confirmation] [--simple-code] [--timeout-seconds 120]
   node operator.mjs status --session <id>
   node operator.mjs windows-update --session <id> --update-id <guid> --revision <number>
   node operator.mjs windows-update-status --session <id>
@@ -49,12 +49,16 @@ try {
     if (options["no-expiry"] && options["ttl-minutes"] !== undefined) {
       throw new Error("--no-expiry and --ttl-minutes cannot be combined");
     }
+    if (options["simple-code"] !== undefined && options["simple-code"] !== true) {
+      throw new Error("--simple-code takes no value");
+    }
     const ttlMinutes = options["no-expiry"] ? null : integer(options["ttl-minutes"], 30);
     const commandTimeoutSeconds = integer(options["timeout-seconds"], 120);
     const { session, joinCode } = await store.createSession({
       ttlMs: ttlMinutes === null ? null : ttlMinutes * 60_000,
       commandTimeoutSeconds,
       requiresApproval: !options["no-confirmation"],
+      simpleCode: options["simple-code"] === true,
     });
     console.log(JSON.stringify({
       sessionId: session.id,

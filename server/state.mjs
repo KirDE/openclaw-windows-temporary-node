@@ -3,6 +3,9 @@ import { chmod, mkdir, readFile, readdir, rename, rm, stat, unlink, writeFile } 
 import { homedir } from "node:os";
 import path from "node:path";
 import {
+  SIMPLE_JOIN_TTL_MS, createSimpleCode, parseJoinCode, releaseAttempt, reserveAttempt,
+} from "./join-code.mjs";
+import {
   acceptProbe, acceptReport, approvedScope, markOnce, matchesHandoff, prepareVerifier, proposeUpdate, pruneReceipts,
   readReceipt, recordUpdate, revokeVerifier, validateOutcome, validateStart,
 } from "./windows-update.mjs";
@@ -115,7 +118,8 @@ export class RelayStore {
 
   async createSession({
     ttlMs = 30 * 60_000,
-    joinTtlMs = DEFAULT_JOIN_TTL_MS,
+    simpleCode = false,
+    joinTtlMs = simpleCode ? SIMPLE_JOIN_TTL_MS : DEFAULT_JOIN_TTL_MS,
     commandTimeoutSeconds = 120,
     requiresApproval = true,
   } = {}) {
@@ -126,12 +130,17 @@ export class RelayStore {
     if (!Number.isInteger(joinTtlMs) || joinTtlMs < 60_000 || joinTtlMs > 60 * 60_000) {
       throw new Error("Join TTL must be between 1 and 60 minutes");
     }
+    if (simpleCode && joinTtlMs > SIMPLE_JOIN_TTL_MS) {
+      throw new Error("Numeric join codes are limited to 10 minutes");
+    }
     if (!Number.isInteger(commandTimeoutSeconds) || commandTimeoutSeconds < 5 || commandTimeoutSeconds > 900) {
       throw new Error("Command timeout must be between 5 and 900 seconds");
     }
     const id = randomId();
     await this.pruneExpired();
-    const joinCode = `${randomToken(8).slice(0, 8)}-${randomToken(8).slice(0, 8)}`.toUpperCase();
+    const joinCode = simpleCode
+      ? await this.unusedSimpleCode()
+      : `${randomToken(8).slice(0, 8)}-${randomToken(8).slice(0, 8)}`.toUpperCase();
     const createdAt = now();
     const expiresAt = ttlMs === null ? null : createdAt + ttlMs;
     const joinExpiresAt = Math.min(createdAt + joinTtlMs, expiresAt ?? Number.POSITIVE_INFINITY);
@@ -157,10 +166,26 @@ export class RelayStore {
     return { session, joinCode };
   }
 
+  async unusedSimpleCode() {
+    const pending = await readdir(path.join(this.root, "join"));
+    let code;
+    do code = createSimpleCode(); while (pending.includes(`${hash(code)}.json`));
+    return code;
+  }
+
   async enroll(joinCode, client = {}) {
-    const normalized = String(joinCode ?? "").trim().toUpperCase();
-    if (!/^[A-Z0-9_-]{8}-[A-Z0-9_-]{8}$/u.test(normalized)) throw new Error("Invalid join code");
-    const codeHash = hash(normalized);
+    const { code, simple } = parseJoinCode(joinCode);
+    if (!simple) return this.#consumeCode(code, client);
+    await this.init();
+    const attempt = await reserveAttempt(this.root);
+    const enrollment = await this.#consumeCode(code, client);
+    // The code is already consumed. A failed cleanup must not lose the session.
+    await releaseAttempt(this.root, attempt).catch(() => {});
+    return enrollment;
+  }
+
+  async #consumeCode(code, client) {
+    const codeHash = hash(code);
     const lookupPath = path.join(this.root, "join", `${codeHash}.json`);
     const consumedPath = `${lookupPath}.used-${randomId()}`;
     try {

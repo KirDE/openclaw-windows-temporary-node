@@ -24,6 +24,49 @@ test("join codes enroll exactly once", async (t) => {
   await assert.rejects(() => store.enroll(joinCode), /already used/u);
 });
 
+test("a numeric code is short-lived, single-use and tolerant of spacing", async (t) => {
+  const store = await fixture(t);
+  await assert.rejects(store.createSession({ simpleCode: true, joinTtlMs: 11 * 60_000 }), /10 minutes/u);
+  for (const format of [code => code, code => code.replaceAll("-", " "), code => code.replaceAll("-", "")]) {
+    const { session, joinCode } = await store.createSession({ simpleCode: true, ttlMs: 2 * 60 * 60_000 });
+    assert.match(joinCode, /^\d{3}-\d{3}-\d{3}$/u);
+    assert.equal(session.joinExpiresAt, session.createdAt + 10 * 60_000);
+    assert.equal((await store.enroll(format(joinCode))).session.id, session.id);
+    await assert.rejects(store.enroll(joinCode), /already used/u);
+  }
+  const { session, joinCode } = await store.createSession({ simpleCode: true });
+  t.mock.method(Date, "now", () => session.joinExpiresAt);
+  await assert.rejects(store.enroll(joinCode), /expired/u);
+});
+
+test("wrong numeric codes share one limit that never blocks long codes", async (t) => {
+  const store = await fixture(t);
+  const other = new RelayStore(store.root);
+  const { joinCode } = await store.createSession({ simpleCode: true });
+  const long = await store.createSession();
+  const wrong = joinCode === "000-000-000" ? "000-000-001" : "000-000-000";
+  await assert.rejects(store.enroll("not a code"), /Invalid/u); // Malformed input is no guess.
+  const guesses = await Promise.allSettled(Array.from({ length: 30 },
+    (_, index) => (index % 2 ? store : other).enroll(wrong)));
+  const count = pattern => guesses.filter(({ reason }) => pattern.test(reason?.message)).length;
+  assert.equal(count(/already used/u), 20);
+  assert.equal(count(/Too many/u), 10);
+  await assert.rejects(store.enroll(joinCode), /Too many/u); // Even the right code.
+  await store.enroll(long.joinCode);
+  const start = Date.now();
+  t.mock.method(Date, "now", () => start + 10 * 60_000 + 1000);
+  const fresh = await store.createSession({ simpleCode: true });
+  await store.enroll(fresh.joinCode);
+});
+
+test("successful numeric codes do not use up the limit", async (t) => {
+  const store = await fixture(t);
+  for (let index = 0; index < 25; index += 1) {
+    const { joinCode } = await store.createSession({ simpleCode: true });
+    await store.enroll(joinCode);
+  }
+});
+
 test("authenticated client receives a command and returns one result", async (t) => {
   const store = await fixture(t);
   const { session, joinCode } = await store.createSession({ commandTimeoutSeconds: 42 });

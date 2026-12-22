@@ -4,13 +4,134 @@ param(
     [ValidatePattern('^https://')]
     [string]$RelayUrl,
     [string]$UpdateId,
-    [int]$Revision
+    [int]$Revision,
+    [ValidateSet('en', 'de', 'ru')]
+    [string]$Language,
+    [switch]$CreateShortcut
 )
 
 Set-StrictMode -Version Latest
 $ErrorActionPreference = 'Stop'
 $ProgressPreference = 'SilentlyContinue'
 [Net.ServicePointManager]::SecurityProtocol = [Net.SecurityProtocolType]::Tls12
+
+function Get-ClientText {
+    param([string]$Name)
+
+    # Keep this file pure ASCII. Windows PowerShell 5.1 reads a local file
+    # without a BOM as ANSI, and a BOM breaks the in-memory start.
+    $tables = @{
+        en = @{
+            yes = 'YES'
+            codePrompt = 'Enter the one-time support code (input is hidden)'
+            codeRejected = 'This code is wrong, expired or already used. Check it with your supporter and try again.'
+            codeBlocked = 'Too many wrong codes were entered. Wait 10 minutes or ask your supporter for a long code.'
+            noConnection = 'No connection to the support server. Check the internet connection and try again. Details: {0}'
+            connected = 'Temporary support session connected.'
+            identity = 'Computer: {0} | User: {1} | Administrator: {2}'
+            approvalMode = 'Every PowerShell script will be displayed and requires typing {0}. Press Ctrl+C to end access.'
+            trustedMode = 'Trusted session: commands run without confirmation. Press Ctrl+C to end access.'
+            updateMode = 'Windows Update always requires local approval, including in trusted sessions.'
+            ended = 'The temporary support session expired or was revoked.'
+            pollFailed = 'Relay request failed: {0}'
+            proposed = 'Proposed PowerShell command'
+            timeout = 'Timeout: {0} seconds'
+            approve = 'Type {0} to execute this command. Press Enter to refuse'
+            deliveryExpired = 'The result delivery window expired.'
+            deliveryRetry = 'Result delivery unconfirmed. Retrying in {0} seconds. Press Ctrl+C to end access.'
+            returned = 'Command result returned: {0}'
+            closeFailed = 'The relay could not confirm closure; the server-side expiry still limits this session.'
+            closed = 'Temporary support access ended. The relay will not restart.'
+            shortcutSaved = 'Shortcut created: {0}. After a restart, double-click it and enter the new code from your supporter. Delete it when support is finished.'
+            shortcutFailed = 'The desktop shortcut could not be created. Support continues without it. Details: {0}'
+        }
+        de = @{
+            yes = 'JA'
+            codePrompt = 'Geben Sie den Einmalcode Ihres Helfers ein (Eingabe ist verdeckt)'
+            codeRejected = 'Der Code ist falsch, abgelaufen oder wurde schon benutzt. Fragen Sie Ihren Helfer und versuchen Sie es noch einmal.'
+            codeBlocked = 'Es wurden zu viele falsche Codes eingegeben. Warten Sie 10 Minuten oder bitten Sie Ihren Helfer um einen langen Code.'
+            noConnection = 'Keine Verbindung zum Support-Server. Pr\u00fcfen Sie die Internetverbindung und versuchen Sie es noch einmal. Details: {0}'
+            connected = 'Die Verbindung zu Ihrem Helfer steht.'
+            identity = 'Computer: {0} | Benutzer: {1} | Administrator: {2}'
+            approvalMode = 'Jeder Befehl wird Ihnen angezeigt und startet erst, wenn Sie {0} eingeben. Mit Strg+C beenden Sie den Zugriff.'
+            trustedMode = 'Vertrauensmodus: Befehle starten ohne R\u00fcckfrage. Mit Strg+C beenden Sie den Zugriff.'
+            updateMode = 'Windows-Updates brauchen immer Ihre Zustimmung an diesem PC, auch im Vertrauensmodus.'
+            ended = 'Die Sitzung ist abgelaufen oder wurde vom Helfer beendet.'
+            pollFailed = 'Der Support-Server antwortet nicht, neuer Versuch folgt. Details: {0}'
+            proposed = 'Ihr Helfer m\u00f6chte diesen Befehl ausf\u00fchren'
+            timeout = 'Dauert h\u00f6chstens {0} Sekunden'
+            approve = 'Zum Erlauben {0} eingeben. Zum Ablehnen nur Enter dr\u00fccken'
+            deliveryExpired = 'Die Zeit zum Senden des Ergebnisses ist abgelaufen.'
+            deliveryRetry = 'Das Ergebnis wurde noch nicht best\u00e4tigt. Neuer Versuch in {0} Sekunden. Mit Strg+C beenden Sie den Zugriff.'
+            returned = 'Ergebnis wurde gesendet: {0}'
+            closeFailed = 'Der Server hat das Ende nicht best\u00e4tigt. Bitte sagen Sie Ihrem Helfer, dass er die Sitzung beenden soll.'
+            closed = 'Der Zugriff ist beendet. Er startet nicht von selbst neu.'
+            shortcutSaved = 'Verkn\u00fcpfung erstellt: {0}. Nach einem Neustart doppelklicken Sie darauf und geben den neuen Code Ihres Helfers ein. L\u00f6schen Sie sie, wenn alles erledigt ist.'
+            shortcutFailed = 'Die Verkn\u00fcpfung konnte nicht erstellt werden. Der Support geht ohne sie weiter. Details: {0}'
+        }
+        ru = @{
+            yes = '\u0414\u0410'
+            codePrompt = '\u0412\u0432\u0435\u0434\u0438\u0442\u0435 \u043e\u0434\u043d\u043e\u0440\u0430\u0437\u043e\u0432\u044b\u0439 \u043a\u043e\u0434, \u043a\u043e\u0442\u043e\u0440\u044b\u0439 \u0432\u0430\u043c \u043f\u0440\u043e\u0434\u0438\u043a\u0442\u043e\u0432\u0430\u043b\u0438 (\u0432\u0432\u043e\u0434 \u0441\u043a\u0440\u044b\u0442)'
+            codeRejected = '\u041a\u043e\u0434 \u043d\u0435\u0432\u0435\u0440\u043d\u044b\u0439, \u0443\u0441\u0442\u0430\u0440\u0435\u043b \u0438\u043b\u0438 \u0443\u0436\u0435 \u0438\u0441\u043f\u043e\u043b\u044c\u0437\u043e\u0432\u0430\u043d. \u0423\u0442\u043e\u0447\u043d\u0438\u0442\u0435 \u043a\u043e\u0434 \u0443 \u0441\u043f\u0435\u0446\u0438\u0430\u043b\u0438\u0441\u0442\u0430 \u0438 \u0432\u0432\u0435\u0434\u0438\u0442\u0435 \u0435\u0449\u0451 \u0440\u0430\u0437.'
+            codeBlocked = '\u0421\u043b\u0438\u0448\u043a\u043e\u043c \u043c\u043d\u043e\u0433\u043e \u043d\u0435\u0432\u0435\u0440\u043d\u044b\u0445 \u043a\u043e\u0434\u043e\u0432. \u041f\u043e\u0434\u043e\u0436\u0434\u0438\u0442\u0435 10 \u043c\u0438\u043d\u0443\u0442 \u0438\u043b\u0438 \u043f\u043e\u043f\u0440\u043e\u0441\u0438\u0442\u0435 \u0443 \u0441\u043f\u0435\u0446\u0438\u0430\u043b\u0438\u0441\u0442\u0430 \u0434\u043b\u0438\u043d\u043d\u044b\u0439 \u043a\u043e\u0434.'
+            noConnection = '\u041d\u0435\u0442 \u0441\u0432\u044f\u0437\u0438 \u0441 \u0441\u0435\u0440\u0432\u0435\u0440\u043e\u043c \u043f\u043e\u0434\u0434\u0435\u0440\u0436\u043a\u0438. \u041f\u0440\u043e\u0432\u0435\u0440\u044c\u0442\u0435 \u0438\u043d\u0442\u0435\u0440\u043d\u0435\u0442 \u0438 \u043f\u043e\u043f\u0440\u043e\u0431\u0443\u0439\u0442\u0435 \u0435\u0449\u0451 \u0440\u0430\u0437. \u041f\u043e\u0434\u0440\u043e\u0431\u043d\u043e\u0441\u0442\u0438: {0}'
+            connected = '\u0421\u0432\u044f\u0437\u044c \u0441\u043e \u0441\u043f\u0435\u0446\u0438\u0430\u043b\u0438\u0441\u0442\u043e\u043c \u0443\u0441\u0442\u0430\u043d\u043e\u0432\u043b\u0435\u043d\u0430.'
+            identity = '\u041a\u043e\u043c\u043f\u044c\u044e\u0442\u0435\u0440: {0} | \u041f\u043e\u043b\u044c\u0437\u043e\u0432\u0430\u0442\u0435\u043b\u044c: {1} | \u0410\u0434\u043c\u0438\u043d\u0438\u0441\u0442\u0440\u0430\u0442\u043e\u0440: {2}'
+            approvalMode = '\u041a\u0430\u0436\u0434\u0430\u044f \u043a\u043e\u043c\u0430\u043d\u0434\u0430 \u0431\u0443\u0434\u0435\u0442 \u043f\u043e\u043a\u0430\u0437\u0430\u043d\u0430 \u043d\u0430 \u044d\u043a\u0440\u0430\u043d\u0435 \u0438 \u0437\u0430\u043f\u0443\u0441\u0442\u0438\u0442\u0441\u044f, \u0442\u043e\u043b\u044c\u043a\u043e \u0435\u0441\u043b\u0438 \u0432\u044b \u0432\u0432\u0435\u0434\u0451\u0442\u0435 {0}. \u0427\u0442\u043e\u0431\u044b \u0437\u0430\u043a\u043e\u043d\u0447\u0438\u0442\u044c, \u043d\u0430\u0436\u043c\u0438\u0442\u0435 Ctrl+C.'
+            trustedMode = '\u0414\u043e\u0432\u0435\u0440\u0435\u043d\u043d\u044b\u0439 \u0440\u0435\u0436\u0438\u043c: \u043a\u043e\u043c\u0430\u043d\u0434\u044b \u0432\u044b\u043f\u043e\u043b\u043d\u044f\u044e\u0442\u0441\u044f \u0431\u0435\u0437 \u0432\u043e\u043f\u0440\u043e\u0441\u043e\u0432. \u0427\u0442\u043e\u0431\u044b \u0437\u0430\u043a\u043e\u043d\u0447\u0438\u0442\u044c, \u043d\u0430\u0436\u043c\u0438\u0442\u0435 Ctrl+C.'
+            updateMode = '\u041e\u0431\u043d\u043e\u0432\u043b\u0435\u043d\u0438\u0435 Windows \u0432\u0441\u0435\u0433\u0434\u0430 \u0442\u0440\u0435\u0431\u0443\u0435\u0442 \u0432\u0430\u0448\u0435\u0433\u043e \u0441\u043e\u0433\u043b\u0430\u0441\u0438\u044f, \u0434\u0430\u0436\u0435 \u0432 \u0434\u043e\u0432\u0435\u0440\u0435\u043d\u043d\u043e\u043c \u0440\u0435\u0436\u0438\u043c\u0435.'
+            ended = '\u0412\u0440\u0435\u043c\u044f \u0441\u0435\u0430\u043d\u0441\u0430 \u0432\u044b\u0448\u043b\u043e, \u0438\u043b\u0438 \u0441\u043f\u0435\u0446\u0438\u0430\u043b\u0438\u0441\u0442 \u0437\u0430\u0432\u0435\u0440\u0448\u0438\u043b \u0435\u0433\u043e.'
+            pollFailed = '\u0421\u0435\u0440\u0432\u0435\u0440 \u043f\u043e\u0434\u0434\u0435\u0440\u0436\u043a\u0438 \u043d\u0435 \u043e\u0442\u0432\u0435\u0447\u0430\u0435\u0442, \u043f\u0440\u043e\u0431\u0443\u0435\u043c \u0435\u0449\u0451 \u0440\u0430\u0437. \u041f\u043e\u0434\u0440\u043e\u0431\u043d\u043e\u0441\u0442\u0438: {0}'
+            proposed = '\u0421\u043f\u0435\u0446\u0438\u0430\u043b\u0438\u0441\u0442 \u0445\u043e\u0447\u0435\u0442 \u0432\u044b\u043f\u043e\u043b\u043d\u0438\u0442\u044c \u044d\u0442\u0443 \u043a\u043e\u043c\u0430\u043d\u0434\u0443'
+            timeout = '\u0417\u0430\u0439\u043c\u0451\u0442 \u043d\u0435 \u0431\u043e\u043b\u044c\u0448\u0435 {0} \u0441\u0435\u043a.'
+            approve = '\u0427\u0442\u043e\u0431\u044b \u0440\u0430\u0437\u0440\u0435\u0448\u0438\u0442\u044c, \u0432\u0432\u0435\u0434\u0438\u0442\u0435 {0}. \u0427\u0442\u043e\u0431\u044b \u043e\u0442\u043a\u0430\u0437\u0430\u0442\u044c\u0441\u044f, \u043f\u0440\u043e\u0441\u0442\u043e \u043d\u0430\u0436\u043c\u0438\u0442\u0435 Enter'
+            deliveryExpired = '\u0412\u0440\u0435\u043c\u044f \u043d\u0430 \u043e\u0442\u043f\u0440\u0430\u0432\u043a\u0443 \u0440\u0435\u0437\u0443\u043b\u044c\u0442\u0430\u0442\u0430 \u0432\u044b\u0448\u043b\u043e.'
+            deliveryRetry = '\u0420\u0435\u0437\u0443\u043b\u044c\u0442\u0430\u0442 \u0435\u0449\u0451 \u043d\u0435 \u043f\u043e\u0434\u0442\u0432\u0435\u0440\u0436\u0434\u0451\u043d. \u041f\u043e\u0432\u0442\u043e\u0440 \u0447\u0435\u0440\u0435\u0437 {0} \u0441\u0435\u043a. \u0427\u0442\u043e\u0431\u044b \u0437\u0430\u043a\u043e\u043d\u0447\u0438\u0442\u044c, \u043d\u0430\u0436\u043c\u0438\u0442\u0435 Ctrl+C.'
+            returned = '\u0420\u0435\u0437\u0443\u043b\u044c\u0442\u0430\u0442 \u043e\u0442\u043f\u0440\u0430\u0432\u043b\u0435\u043d: {0}'
+            closeFailed = '\u0421\u0435\u0440\u0432\u0435\u0440 \u043d\u0435 \u043f\u043e\u0434\u0442\u0432\u0435\u0440\u0434\u0438\u043b \u0437\u0430\u0432\u0435\u0440\u0448\u0435\u043d\u0438\u0435. \u041f\u043e\u043f\u0440\u043e\u0441\u0438\u0442\u0435 \u0441\u043f\u0435\u0446\u0438\u0430\u043b\u0438\u0441\u0442\u0430 \u0437\u0430\u043a\u0440\u044b\u0442\u044c \u0441\u0435\u0430\u043d\u0441.'
+            closed = '\u0414\u043e\u0441\u0442\u0443\u043f \u0437\u0430\u0432\u0435\u0440\u0448\u0451\u043d. \u0421\u0430\u043c \u043e\u043d \u043d\u0435 \u0432\u043e\u0437\u043e\u0431\u043d\u043e\u0432\u0438\u0442\u0441\u044f.'
+            shortcutSaved = '\u042f\u0440\u043b\u044b\u043a \u0441\u043e\u0437\u0434\u0430\u043d: {0}. \u041f\u043e\u0441\u043b\u0435 \u043f\u0435\u0440\u0435\u0437\u0430\u0433\u0440\u0443\u0437\u043a\u0438 \u0434\u0432\u0430\u0436\u0434\u044b \u0449\u0451\u043b\u043a\u043d\u0438\u0442\u0435 \u043f\u043e \u043d\u0435\u043c\u0443 \u0438 \u0432\u0432\u0435\u0434\u0438\u0442\u0435 \u043d\u043e\u0432\u044b\u0439 \u043a\u043e\u0434 \u043e\u0442 \u0441\u043f\u0435\u0446\u0438\u0430\u043b\u0438\u0441\u0442\u0430. \u041a\u043e\u0433\u0434\u0430 \u0432\u0441\u0451 \u0431\u0443\u0434\u0435\u0442 \u0433\u043e\u0442\u043e\u0432\u043e, \u0443\u0434\u0430\u043b\u0438\u0442\u0435 \u044f\u0440\u043b\u044b\u043a.'
+            shortcutFailed = '\u041d\u0435 \u0443\u0434\u0430\u043b\u043e\u0441\u044c \u0441\u043e\u0437\u0434\u0430\u0442\u044c \u044f\u0440\u043b\u044b\u043a. \u041f\u043e\u0434\u0434\u0435\u0440\u0436\u043a\u0430 \u043f\u0440\u043e\u0434\u043e\u043b\u0436\u0438\u0442\u0441\u044f \u0431\u0435\u0437 \u043d\u0435\u0433\u043e. \u041f\u043e\u0434\u0440\u043e\u0431\u043d\u043e\u0441\u0442\u0438: {0}'
+        }
+    }
+    if (-not $Name) { $Name = [Globalization.CultureInfo]::CurrentUICulture.TwoLetterISOLanguageName }
+    if (-not $tables.ContainsKey($Name)) { $Name = 'en' }
+    $text = @{}
+    foreach ($entry in $tables[$Name].GetEnumerator()) {
+        $text[$entry.Key] = [regex]::Unescape($entry.Value)
+    }
+    return $text
+}
+
+function Save-SupportShortcut {
+    # A plain desktop link that the user opens. It holds only the public Relay
+    # address and language: no code, no token and no automatic start.
+    param([string]$Relay, [string]$Name, [string]$Folder = [Environment]::GetFolderPath('Desktop'))
+
+    # The address becomes part of a command line. Allow no quoting characters.
+    if ($Relay.Length -gt 200 -or $Relay -notmatch '\Ahttps://[a-z0-9.-]+(:[0-9]{1,5})?(/[a-z0-9._~-]+)*\z') {
+        throw 'Unsupported Relay URL.'
+    }
+    $file = Join-Path $Folder 'Temporary Support.lnk'
+    $link = (New-Object -ComObject WScript.Shell).CreateShortcut($file)
+    if ((Test-Path -LiteralPath $file) -and $link.Description -cne 'Temporary PowerShell Support') {
+        throw "Another file already exists: $file"
+    }
+    $options = if ($Name) { " -Language $Name" }
+    $link.TargetPath = Join-Path ([Environment]::SystemDirectory) 'WindowsPowerShell\v1.0\powershell.exe'
+    $link.Arguments = '-NoProfile -Command "try { [Net.ServicePointManager]::SecurityProtocol = ''Tls12''; ' +
+        "& ([ScriptBlock]::Create((Invoke-RestMethod -UseBasicParsing -MaximumRedirection 0 -Uri '$Relay/client.ps1'))) -RelayUrl '$Relay'$options } " +
+        'catch { Write-Host $_.Exception.Message -ForegroundColor Red }; Read-Host ''Enter''"'
+    $link.Description = 'Temporary PowerShell Support'
+    $link.Save()
+    return $file
+}
+
+function Read-SupportCode {
+    $secureCode = Read-Host $text.codePrompt -AsSecureString
+    try { return ConvertFrom-SecureText -Value $secureCode }
+    finally { $secureCode.Dispose() }
+}
 
 function ConvertFrom-SecureText {
     param([Parameter(Mandatory)][Security.SecureString]$Value)
@@ -424,6 +545,7 @@ if ($env:OS -ne 'Windows_NT') {
     throw 'This client must run on Windows.'
 }
 
+$text = Get-ClientText -Name $Language
 $base = $RelayUrl.TrimEnd('/')
 $identity = [Security.Principal.WindowsIdentity]::GetCurrent()
 $principal = New-Object Security.Principal.WindowsPrincipal($identity)
@@ -450,15 +572,37 @@ if ($updateConsent) {
     }
 }
 
-$secureCode = Read-Host 'Enter the one-time support code (input is hidden)' -AsSecureString
-$joinCode = ConvertFrom-SecureText -Value $secureCode
-$secureCode.Dispose()
+if ($CreateShortcut) {
+    try {
+        $shortcut = Save-SupportShortcut -Relay $base -Name $Language
+        Write-Host ($text.shortcutSaved -f $shortcut) -ForegroundColor Cyan
+    }
+    catch { Write-Warning ($text.shortcutFailed -f $_.Exception.Message) }
+}
+
+$joinCode = Read-SupportCode
 
 $enrollment = $null
 try {
-    $enrollment = Invoke-RelayJson -Method POST -Uri "$base/v1/enroll" -Body @{
-        joinCode = $joinCode
-        client = $clientInfo
+    for ($attempt = 1; $null -eq $enrollment; $attempt++) {
+        try {
+            $enrollment = Invoke-RelayJson -Method POST -Uri "$base/v1/enroll" -Body @{
+                joinCode = $joinCode
+                client = $clientInfo
+            }
+            if ($null -eq $enrollment) { throw 'Empty response.' }
+        }
+        catch {
+            $statusCode = 0
+            try { $statusCode = [int]$_.Exception.Response.StatusCode } catch { $statusCode = 0 }
+            if ($statusCode -eq 429) { throw $text.codeBlocked }
+            if ($statusCode -ne 400) { throw ($text.noConnection -f $_.Exception.Message) }
+            # With update consent, 400 can also mean a rejected scope.
+            if ($updateConsent) { throw }
+            if ($attempt -ge 3) { throw $text.codeRejected }
+            Write-Warning $text.codeRejected
+            $joinCode = Read-SupportCode
+        }
     }
 }
 finally {
@@ -473,16 +617,16 @@ $requiresApproval = if ($null -eq $approvalProperty) { $true } else { [bool]$app
 $headers = @{ Authorization = "Bearer $clientToken" }
 $retryResults = $requiresApproval -and $null -ne $enrollment.expiresAt
 
-Write-Host "`nTemporary support session connected." -ForegroundColor Green
-Write-Host "Computer: $($env:COMPUTERNAME) | User: $($env:USERNAME) | Administrator: $isAdmin"
+Write-Host "`n$($text.connected)" -ForegroundColor Green
+Write-Host ($text.identity -f $env:COMPUTERNAME, $env:USERNAME, $isAdmin)
 if ($requiresApproval) {
-    Write-Host 'Every PowerShell script will be displayed and requires typing YES. Press Ctrl+C to end access.' -ForegroundColor Yellow
+    Write-Host ($text.approvalMode -f $text.yes) -ForegroundColor Yellow
 }
 else {
-    Write-Host 'Trusted session: commands run without confirmation. Press Ctrl+C to end access.' -ForegroundColor Yellow
+    Write-Host $text.trustedMode -ForegroundColor Yellow
 }
 
-Write-Host 'Windows Update always requires local approval, including in trusted sessions.'
+Write-Host $text.updateMode
 try {
     while ($true) {
         $command = $null
@@ -493,9 +637,9 @@ try {
             $statusCode = 0
             try { $statusCode = [int]$_.Exception.Response.StatusCode } catch { $statusCode = 0 }
             if ($statusCode -eq 400 -or $statusCode -eq 401) {
-                throw 'The temporary support session expired or was revoked.'
+                throw $text.ended
             }
-            Write-Warning "Relay request failed: $($_.Exception.Message)"
+            Write-Warning ($text.pollFailed -f $_.Exception.Message)
             Start-Sleep -Seconds $pollSeconds
             continue
         }
@@ -522,11 +666,11 @@ try {
         }
         else {
             $deliveryWindow = if ($retryResults) { $enrollment }
-            Write-Host "`n----- Proposed PowerShell command -----" -ForegroundColor Cyan
+            Write-Host "`n----- $($text.proposed) -----" -ForegroundColor Cyan
             Write-Host ([string]$command.script)
-            Write-Host "----- Timeout: $([int]$command.timeoutSeconds) seconds -----" -ForegroundColor Cyan
-            $approval = if ($requiresApproval) { Read-Host 'Type YES to execute this command' } else { 'YES' }
-            if ($approval -cne 'YES') {
+            Write-Host "----- $($text.timeout -f [int]$command.timeoutSeconds) -----" -ForegroundColor Cyan
+            $approval = if ($requiresApproval) { Read-Host ($text.approve -f $text.yes) } else { 'YES' }
+            if ($approval -cnotin 'YES', $text.yes) {
                 $result = @{ commandId = $commandId; status = 'denied'; output = 'The Windows user denied this command.' }
             }
             else {
@@ -563,7 +707,7 @@ try {
         $retrySeconds = [Math]::Min(30, $pollSeconds)
         while ($true) {
             if ($null -ne $deliveryWindow -and [DateTimeOffset]::UtcNow.ToUnixTimeMilliseconds() -ge $deliveryWindow.expiresAt) {
-                throw 'The result delivery window expired.'
+                throw $text.deliveryExpired
             }
             try {
                 $ack = Invoke-RelayJson -Method POST -Uri "$base/v1/results?session=$sessionId" -Headers $headers -Body $result
@@ -576,7 +720,7 @@ try {
                 if ($null -eq $deliveryWindow) { throw }
                 try { $statusCode = [int]$_.Exception.Response.StatusCode } catch { $statusCode = 0 }
                 if ($statusCode -in 400, 401, 403) {
-                    throw 'The temporary support session expired or was revoked.'
+                    throw $text.ended
                 }
                 if ($statusCode -eq 0) {
                     if ($_.Exception -isnot [Net.WebException] -and
@@ -590,9 +734,9 @@ try {
                 }
             }
             if ([DateTimeOffset]::UtcNow.ToUnixTimeMilliseconds() -ge $deliveryWindow.expiresAt) {
-                throw 'The result delivery window expired.'
+                throw $text.deliveryExpired
             }
-            Write-Warning "Result delivery unconfirmed. Retrying in $retrySeconds seconds. Press Ctrl+C to end access."
+            Write-Warning ($text.deliveryRetry -f $retrySeconds)
             Start-Sleep -Seconds $retrySeconds
             $retrySeconds = [Math]::Min(30, 2 * $retrySeconds)
         }
@@ -604,7 +748,7 @@ try {
             }
             break
         }
-        Write-Host "Command result returned: $($result.status)" -ForegroundColor Gray
+        Write-Host ($text.returned -f $result.status) -ForegroundColor Gray
     }
 }
 finally {
@@ -613,10 +757,12 @@ finally {
             Invoke-RelayJson -Method POST -Uri "$base/v1/close?session=$sessionId" -Headers $headers -Body @{} | Out-Null
         }
         catch {
-            Write-Warning 'The relay could not confirm closure; the server-side expiry still limits this session.'
+            try { $statusCode = [int]$_.Exception.Response.StatusCode } catch { $statusCode = 0 }
+            # 400 and 401 mean that the session is already gone.
+            if ($statusCode -notin 400, 401) { Write-Warning $text.closeFailed }
         }
     }
     $clientToken = $null
     $headers.Clear()
-    Write-Host 'Temporary support access ended. The relay will not restart.' -ForegroundColor Green
+    Write-Host $text.closed -ForegroundColor Green
 }
